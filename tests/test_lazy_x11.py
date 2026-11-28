@@ -34,7 +34,12 @@ else:
     except Exception:
         _SKIP_REASON = "python-xlib 미설치"
 
-pytestmark = pytest.mark.skipif(_SKIP_REASON is not None, reason=_SKIP_REASON or "")
+# real_clipboard: owns the real CLIPBOARD — tests/conftest.py skips it on Linux
+# unless IC_TEST_REAL_CLIPBOARD=1 (CI sets it).
+pytestmark = [
+    pytest.mark.skipif(_SKIP_REASON is not None, reason=_SKIP_REASON or ""),
+    pytest.mark.real_clipboard,
+]
 
 
 def _make_offer(kind: str, items, total_size: int) -> dict:

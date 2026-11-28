@@ -28,6 +28,10 @@ jobs:
   linux:
     name: Linux pytest (Xvfb)
     runs-on: ubuntu-latest
+    env:
+      # Xvfb is a throwaway display — let the real-clipboard tests run here
+      # (tests/conftest.py skips them on Linux without this opt-in).
+      IC_TEST_REAL_CLIPBOARD: '1'
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -50,6 +54,10 @@ jobs:
   linux-wayland:
     name: Linux Wayland (headless sway, best-effort)
     runs-on: ubuntu-latest
+    env:
+      # headless sway is a throwaway compositor — opt in to the real-clipboard
+      # tests (tests/conftest.py skips them on Linux without it).
+      IC_TEST_REAL_CLIPBOARD: '1'
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
