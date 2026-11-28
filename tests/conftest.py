@@ -28,7 +28,10 @@ if str(ROOT) not in sys.path:
 # D-Bus, and the app's text write goes to wl-copy or Klipper regardless of DISPLAY.
 # To run the real-clipboard tests locally, use a session with no desktop
 # clipboard: `env -u WAYLAND_DISPLAY -u XDG_SESSION_TYPE -u DBUS_SESSION_BUS_ADDRESS
-# IC_TEST_REAL_CLIPBOARD=1 xvfb-run -a python -m pytest tests/`.
+# -u XDG_RUNTIME_DIR IC_TEST_REAL_CLIPBOARD=1 xvfb-run -a python -m pytest tests/`.
+# XDG_RUNTIME_DIR must go too: with WAYLAND_DISPLAY unset, libwayland (wl-copy)
+# falls back to $XDG_RUNTIME_DIR/wayland-0, which is the real compositor on many
+# desktops.
 REAL_CLIPBOARD_OPT_IN = "IC_TEST_REAL_CLIPBOARD"
 
 
