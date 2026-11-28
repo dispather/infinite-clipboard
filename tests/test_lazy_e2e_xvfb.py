@@ -39,7 +39,12 @@ else:
     except Exception:
         _SKIP = "python-xlib 미설치"
 
-pytestmark = pytest.mark.skipif(_SKIP is not None, reason=_SKIP or "")
+# real_clipboard: owns the real CLIPBOARD — tests/conftest.py skips it on Linux
+# unless IC_TEST_REAL_CLIPBOARD=1 (CI sets it).
+pytestmark = [
+    pytest.mark.skipif(_SKIP is not None, reason=_SKIP or ""),
+    pytest.mark.real_clipboard,
+]
 
 from config import AppConfig  # noqa: E402
 from core.protocol import generate_peer_id  # noqa: E402
