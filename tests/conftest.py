@@ -1,5 +1,7 @@
 """pytest 공통 설정 — 프로젝트 루트를 sys.path에 추가."""
 
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -8,6 +10,109 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+
+# ── Linux: keep tests off the developer's real desktop clipboard ──────────────
+#
+# 2026-11-29: on a Linux desktop with the installed app running, a plain `pytest`
+# took the real clipboard — test_lazy_e2e_xvfb's tmp e2e.txt and test_lazy_x11's
+# fake PNG were owned through X11 (XWayland syncs that into the Wayland clipboard),
+# the installed app saw them as real copies ("[클립보드] 변경 감지: files" → offer
+# error on a vanished tmp path; "cannot identify image file"), and could offer
+# them to other PCs while overwriting what the user had copied.
+#
+# Rule: on Linux the real clipboard is off-limits unless the run opts in with
+# IC_TEST_REAL_CLIPBOARD=1. CI sets it (Xvfb / headless sway are throwaway
+# displays). Do NOT auto-allow "DISPLAY is Xvfb": `xvfb-run` started from a
+# desktop terminal still inherits WAYLAND_DISPLAY / XDG_SESSION_TYPE / the session
+# D-Bus, and the app's text write goes to wl-copy or Klipper regardless of DISPLAY.
+# To run the real-clipboard tests locally, use a session with no desktop
+# clipboard: `env -u WAYLAND_DISPLAY -u XDG_SESSION_TYPE -u DBUS_SESSION_BUS_ADDRESS
+# -u XDG_RUNTIME_DIR IC_TEST_REAL_CLIPBOARD=1 xvfb-run -a python -m pytest tests/`.
+# XDG_RUNTIME_DIR must go too: with WAYLAND_DISPLAY unset, libwayland (wl-copy)
+# falls back to $XDG_RUNTIME_DIR/wayland-0, which is the real compositor on many
+# desktops.
+REAL_CLIPBOARD_OPT_IN = "IC_TEST_REAL_CLIPBOARD"
+
+
+def _real_clipboard_allowed() -> bool:
+    if sys.platform != "linux":
+        # macOS has its own sibling guard item; Windows tests are CI-only.
+        return True
+    return os.environ.get(REAL_CLIPBOARD_OPT_IN) == "1"
+
+
+def pytest_configure(config):
+    config.addinivalue_line(
+        "markers",
+        "real_clipboard: owns or writes the real OS clipboard; on Linux skipped "
+        f"unless {REAL_CLIPBOARD_OPT_IN}=1 (set in CI)",
+    )
+
+
+def pytest_collection_modifyitems(config, items):
+    if _real_clipboard_allowed():
+        return
+    skip = pytest.mark.skip(
+        reason=f"real clipboard test — skipped on Linux unless {REAL_CLIPBOARD_OPT_IN}=1 "
+        "(CI sets it; locally run it on a throwaway display, see tests/conftest.py)"
+    )
+    for item in items:
+        if item.get_closest_marker("real_clipboard"):
+            item.add_marker(skip)
+
+
+# Captured at import: a test that monkeypatches subprocess.Popen with a fake has
+# opted into a fake, so the write wrapper below lets that call through.
+_REAL_POPEN = subprocess.Popen
+
+
+@pytest.fixture(autouse=True)
+def _no_real_linux_clipboard(monkeypatch):
+    """Unmarked tests must not reach the real clipboard either (Linux, no opt-in).
+
+    Every Linux path that can put something on the desktop clipboard is closed
+    here, and each closed path behaves the way a headless run already does (the
+    suite is green headless, so no test depends on these succeeding):
+      - X11 / Wayland lazy provider construction raises → get_lazy_provider()
+        returns None (its own fallback), so no selection is ever owned;
+      - core.clipboard_manager._write_via_subprocess (wl-copy / xclip / xsel)
+        returns False unless the test replaced subprocess.Popen with a fake;
+      - LinuxClipboard never binds Klipper D-Bus (setClipboardContents is the
+        last write fallback) and never starts `wl-paste --watch` on the user's
+        clipboard.
+    Tests that patch these themselves still win (their monkeypatch runs later).
+    """
+    if _real_clipboard_allowed():
+        return
+
+    def _blocked_provider_init(self, *_a, **_k):
+        raise RuntimeError(
+            f"real clipboard provider blocked in tests (set {REAL_CLIPBOARD_OPT_IN}=1)"
+        )
+
+    for modname, clsname in (("core.lazy_x11", "X11LazyProvider"),
+                             ("core.lazy_wayland", "WaylandLazyProvider")):
+        try:
+            mod = __import__(modname, fromlist=[clsname])
+        except Exception:
+            continue  # backend deps missing → factory already returns None
+        monkeypatch.setattr(getattr(mod, clsname), "__init__", _blocked_provider_init)
+
+    try:
+        from core import clipboard_manager as cm
+    except ImportError:
+        return
+    real_write = cm._write_via_subprocess
+
+    def _guarded_write(cmd, payload, env=None, timeout=5.0):
+        if subprocess.Popen is _REAL_POPEN:
+            return False  # would hit the real clipboard tool
+        return real_write(cmd, payload, env=env, timeout=timeout)
+
+    monkeypatch.setattr(cm, "_write_via_subprocess", _guarded_write)
+    monkeypatch.setattr(cm.LinuxClipboard, "_init_klipper_dbus", lambda self: None)
+    monkeypatch.setattr(cm.LinuxClipboard, "_start_watch", lambda self: None)
 
 
 @pytest.fixture(autouse=True)
