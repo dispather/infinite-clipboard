@@ -29,7 +29,7 @@ task_ref: infinite-clipboard::error-events-uuid-signature-split
 
 worktree 에서는 `.next-tasks.json` 을 고치지 말라는 지시가 있어 원장에 직접 달지 않았다. 아래 값을 조율자가 달아 주면 된다.
 
-- 수집 파일 전수 확인 [실측]: `~/.config/InfiniteClipboard/collected-logs/*/events*.jsonl` 4개 파일(기기 4대)을 확인했다. head 에 UUID 조각(`<id>-<n>`)이 든 서명은 정확히 3개이고, 모두 `core.lazy_win` WARNING (SH-KNU 기기)이다. 원장 항목 `infinite-clipboard::win-lazy-fetch-unprovided-fallback` 의 서명 3개(`0dd091ce011d8e91` · `2d1223dc8acc37f9` · `7561dce5da055eed`)와 같다. 그 밖에 UUID 조각이 든 서명은 없다.
+- 수집 파일 전수 확인 [실측]: `~/.config/InfiniteClipboard/collected-logs/*/events*.jsonl` 4개 파일(기기 4대)을 확인했다. head 에 UUID 조각(`<id>-<n>`)이 든 서명은 정확히 3개이고, 모두 `core.lazy_win` WARNING (Windows 기기 1대)이다. 원장 항목 `infinite-clipboard::win-lazy-fetch-unprovided-fallback` 의 서명 3개(`0dd091ce011d8e91` · `2d1223dc8acc37f9` · `7561dce5da055eed`)와 같다. 그 밖에 UUID 조각이 든 서명은 없다.
   - 양성 대조: 같은 스캔이 알려진 서명 3개를 모두 찾았다. 옛 head 로 `make_signature` 를 다시 계산하면 `7561dce5da055eed` 가 그대로 나온다.
 - 원장 grep [실측]: 본 체크아웃 `.next-tasks.json` 에서 `<id>-<n>` 은 이 작업 항목의 condition(1곳)에만 있다.
 - **새 서명** [실측]: `make_signature("WARNING", "core.lazy_win", "Windows lazy fetch 실패 — 미제공(→fallback): <id>")` = **`1f2c61d6f8dd5e42`**. 이 값을 win-lazy-fetch 항목 signatures 에 옛 3개와 함께 단다. 구판 기기는 릴리스 전까지 옛 서명을 계속 보낸다.
