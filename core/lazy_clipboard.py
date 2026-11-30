@@ -78,6 +78,33 @@ class FetchedContent:
 FetchCallback = Callable[[str], FetchedContent]
 
 
+class GracePeek(Exception):
+    """fetch_callback 이 «아직 내주지 않음»을 알리는 정상 신호 (실패가 아니다).
+
+    v3.0.3 타이밍 가드: 등록 직후 grace 안의 read(OS 셸/DE 의 즉시 peek)는 전송하지
+    않는다. provider 는 빈 결과를 내주고 캐시를 채우지 않으므로, 진짜 paste 가 다시
+    콜백을 부른다. provider 는 이것을 WARNING(fetch 실패)이 아니라 INFO 로 남긴다 —
+    2026-11-30 Windows 3.0.23: 셸 peek 3회가 «lazy fetch 실패» WARNING 으로 오류
+    수집에 올라 결함처럼 보였다(예외 문자열이 offer_id 뿐이라 원인도 안 보였다).
+    """
+
+
+def fetch_error_text(e: BaseException) -> str:
+    """fetch 콜백 예외의 로그 문자열 — 타입명을 붙인다(문자열이 id 하나뿐인 예외 대비)."""
+    return f"{type(e).__name__}: {e}"
+
+
+def log_fetch_exception(log, backend: str, outcome: str, e: BaseException) -> None:
+    """provider 공통: fetch 콜백 예외를 로그. GracePeek 은 INFO(정상), 나머지는 WARNING.
+
+    backend: 로그 접두("Windows" 등), outcome: 실패 시 provider 가 하는 일("미제공" 등).
+    """
+    if isinstance(e, GracePeek):
+        log.info(f"{backend} lazy fetch 보류 — grace peek(정상, 진짜 paste 때 다시 호출): {e}")
+        return
+    log.warning(f"{backend} lazy fetch 실패 — {outcome}(→fallback): {fetch_error_text(e)}")
+
+
 class OwnerThreadBusy(Exception):
     """OwnerThreadCall 이 제한 시간 안에 시작되지 못해 취소됨 (소유 스레드가 바쁨)."""
 

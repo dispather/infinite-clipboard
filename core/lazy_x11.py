@@ -34,6 +34,7 @@ from urllib.parse import quote
 from core.lazy_clipboard import (
     LazyClipboardProvider, FetchedContent, FetchCallback,
     KIND_FILE, KIND_IMAGE, OwnerThreadCall, OwnerThreadBusy,
+    log_fetch_exception,
 )
 
 # python-xlib — 부재 시 ImportError → 팩토리가 잡아 None (fallback)
@@ -222,7 +223,7 @@ class X11LazyProvider(LazyClipboardProvider):
             try:
                 fetched = cb(offer.get("offer_id"))
             except Exception as e:
-                logger.warning(f"X11 lazy fetch 실패 — 요청 거부(→fallback): {e}")
+                log_fetch_exception(logger, "X11", "요청 거부", e)
                 return None
             with self._lock:
                 if self._offer is offer:  # fetch 도중 supersede 안 됐으면 캐시
