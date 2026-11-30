@@ -61,7 +61,7 @@ from core.file_transfer import (
 )
 from core.privacy import detect_sensitive_kind
 # v3.0 lazy provider (OS 별 백엔드 팩토리 — 헤드리스/미지원 시 None graceful)
-from core.lazy_clipboard import get_lazy_provider, FetchedContent, KIND_FILE, KIND_IMAGE
+from core.lazy_clipboard import get_lazy_provider, FetchedContent, KIND_FILE, KIND_IMAGE, GracePeek
 from core.actionable_notify import get_actionable_notifier
 from core import updater
 from ui.i18n import get_language, t
@@ -187,11 +187,12 @@ def _setup_logging(debug=False, purge_legacy=False):
 logger = logging.getLogger("infinite-clipboard")
 
 
-class _GracePeek(Exception):
+class _GracePeek(GracePeek):
     """v3.0.3 타이밍 가드 — 등록 직후 grace 안의 read(OS 셸/DE 의 즉시 peek)를 나타낸다.
 
     _provider_fetch 가 던지면 provider 는 빈 결과를 내주고(전송 안 함), 진짜 paste(grace
     후)는 다시 콜백을 호출해 정상 전송된다. 일반 fetch 실패와 구분해 알림을 띄우지 않는다.
+    core.lazy_clipboard.GracePeek 의 하위 — provider 는 이것을 실패 WARNING 이 아닌 INFO 로 남긴다.
     """
 
 

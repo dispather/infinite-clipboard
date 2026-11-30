@@ -48,6 +48,7 @@ from typing import Optional
 from core.lazy_clipboard import (
     LazyClipboardProvider, FetchedContent, FetchCallback,
     KIND_FILE, KIND_IMAGE, OwnerThreadCall, OwnerThreadBusy,
+    log_fetch_exception,
 )
 
 # pyobjc — 부재/비-macOS 면 ImportError → 팩토리가 잡아 None (fallback)
@@ -297,7 +298,7 @@ class MacLazyProvider(LazyClipboardProvider):
                 try:
                     fetched = cb(offer.get("offer_id"))
                 except Exception as e:  # noqa: BLE001
-                    logger.warning(f"macOS lazy fetch 실패 — 미제공(→fallback): {e}")
+                    log_fetch_exception(logger, "macOS", "미제공", e)
                 finally:
                     with self._lock:
                         self._providing = False
