@@ -100,7 +100,11 @@ _RE_URL = re.compile(r"\b[a-zA-Z][a-zA-Z0-9+.-]*://\S+")
 _RE_WINPATH = re.compile(r"\b[A-Za-z]:\\[^\s:,;)]*")
 _RE_POSIXPATH = re.compile(r"(?<![\w.])(?:~|\.{1,2})?/[^\s:,;)]+")
 _RE_IPV4 = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b")
-_RE_HEXID = re.compile(r"\b[0-9a-fA-F]{6,}\b|\b[0-9a-fA-F]{8}-[0-9a-fA-F-]{27,}\b")
+# UUID must be replaced before _RE_HEXID: "-" is a word boundary, so the plain-hex
+# branch would eat the first 8 hex digits and leave a per-UUID tail (<id>-<n>d<n>e-...),
+# giving every UUID its own signature.
+_RE_UUID = re.compile(r"\b[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\b")
+_RE_HEXID = re.compile(r"\b[0-9a-fA-F]{6,}\b")
 _RE_NUM = re.compile(r"\d+(?:[.,]\d+)*")
 _RE_SPACE = re.compile(r"\s+")
 
@@ -113,6 +117,7 @@ def normalize_head(message: str) -> str:
     s = _RE_WINPATH.sub("<path>", s)
     s = _RE_POSIXPATH.sub("<path>", s)
     s = _RE_IPV4.sub("<ip>", s)
+    s = _RE_UUID.sub("<id>", s)
     s = _RE_HEXID.sub("<id>", s)
     s = _RE_NUM.sub("<n>", s)
     s = _RE_SPACE.sub(" ", s).strip()

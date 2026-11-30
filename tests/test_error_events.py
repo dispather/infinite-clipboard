@@ -453,3 +453,35 @@ def test_rotating_log_files_are_0600(tmp_path):
 def test_config_collect_error_logs_default_off_and_validated():
     assert AppConfig(auth_key=AUTH_KEY).collect_error_logs is False
     assert AppConfig(auth_key=AUTH_KEY, collect_error_logs="yes").collect_error_logs is False
+
+
+# ── normalize_head: UUID / hex / number mix ─────────────────────────────
+
+
+@pytest.mark.parametrize("uuid", [
+    "3f2a9c1b-0d4e-4ac8-9f12-ad34567890ab",
+    "00000000-1111-2222-3333-444444444444",
+    "3F2A9C1B-0D4E-4AC8-9F12-AD34567890AB",
+])
+def test_normalize_head_uuid_is_one_id(uuid):
+    head = ee.normalize_head(f"Windows lazy fetch 실패 — 미제공(→fallback): {uuid}")
+    assert head == "Windows lazy fetch 실패 — 미제공(→fallback): <id>"
+
+
+def test_different_uuids_share_one_signature():
+    a = ee.normalize_head("fetch failed for 3f2a9c1b-0d4e-4ac8-9f12-ad34567890ab now")
+    b = ee.normalize_head("fetch failed for 9e8d7c6b-5a49-4382-a1b0-ffeeddccbbaa now")
+    assert a == b == "fetch failed for <id> now"
+    assert ee.make_signature("WARNING", "x", a) == ee.make_signature("WARNING", "x", b)
+
+
+def test_normalize_head_short_hex_numbers_and_uuid_mixed():
+    msg = ("clip 3f2a9c1b-0d4e-4ac8-9f12-ad34567890ab hash deadbeef12 "
+           "size 42 v3.0.20 tag abc12 word cafe")
+    assert ee.normalize_head(msg) == "clip <id> hash <id> size <n> v<n> tag abc<n> word cafe"
+
+
+def test_normalize_head_uuid_like_but_malformed_not_eaten_as_uuid():
+    # 8-4-4-4-11: not a UUID -> the hex branch still masks the long groups only
+    head = ee.normalize_head("x 3f2a9c1b-0d4e-4ac8-9f12-ad34567890a y")
+    assert head.startswith("x <id>-")
