@@ -1,5 +1,7 @@
 ---
-round_trip_status: open
+round_trip_status: closed
+closed_by: "2026-12-01-delegation-caf2293c-response-to-project-manager.md"
+closed_at: 2026-12-01
 round_trip: request
 ball: infinite-clipboard
 expects_reply: true
