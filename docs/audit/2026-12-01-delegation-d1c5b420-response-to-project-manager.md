@@ -34,6 +34,12 @@ worktree 에서는 `.next-tasks.json` 을 고치지 말라는 지시가 있어 �
 - 원장 grep [실측]: 본 체크아웃 `.next-tasks.json` 에서 `<id>-<n>` 은 이 작업 항목의 condition(1곳)에만 있다.
 - **새 서명** [실측]: `make_signature("WARNING", "core.lazy_win", "Windows lazy fetch 실패 — 미제공(→fallback): <id>")` = **`1f2c61d6f8dd5e42`**. 이 값을 win-lazy-fetch 항목 signatures 에 옛 3개와 함께 단다. 구판 기기는 릴리스 전까지 옛 서명을 계속 보낸다.
 
+### 보정 — 형제 위임 dlg-20261201-caf2293c 와 겹침 (처리 중 도착)
+
+같은 날 win-lazy-fetch 항목이 별도 위임(`dlg-20261201-caf2293c`)으로 분배됐다. 그 항목의 condition 에는 «예외 메시지에 타입이 안 남는 것도 같이 고칠 것({type(e).__name__}…)»이 들어 있다. 그 수정이 들어가면 경고 문구 자체가 바뀌어 서명이 **한 번 더** 바뀐다. 따라서 위 `1f2c61d6f8dd5e42` 는 «이 커밋만 들어간 판본»의 서명이다.
+- 예: 문구가 `…: {type(e).__name__}: {e}` 가 되면 head 는 `…: KeyError: <id>` 이고 서명은 `4639ff00be3bc05c` 다. 예외 타입이 KeyError 라는 것과 문구 모양은 [추정]이고, 그쪽 구현을 보기 전에는 확정할 수 없다.
+- 조율자 할 일: 두 브랜치를 머지한 뒤 실제 문구로 `make_signature("WARNING", "core.lazy_win", normalize_head(<새 문구 예시>))` 를 한 번 계산한다. 그 값을 signatures 에 단다. 두 수정이 같은 릴리스에 실리면 `1f2c61d6…` 는 기기에서 실제로 나오지 않는다.
+
 ## 근거 명령
 
 ```
@@ -52,7 +58,7 @@ done:
 
 leftover:
 - 원장 항목 `infinite-clipboard::win-lazy-fetch-unprovided-fallback` 의 signatures 에 새 서명 `1f2c61d6f8dd5e42` 를 추가해야 한다. worktree 원장 편집 금지라 못 했다. 기존 항목 수정이라 새 task 가 아니다 · task_ref: infinite-clipboard::win-lazy-fetch-unprovided-fallback
-  ⛳착수: 본 체크아웃에서 그 항목 signatures 배열에 `1f2c61d6f8dd5e42` 를 append(옛 3개 유지)
+  ⛳착수: 두 브랜치(이 브랜치 · dlg-20261201-caf2293c) 머지 뒤 실제 경고 문구로 새 서명을 다시 계산해 그 항목 signatures 에 append(옛 3개 유지). caf2293c 가 문구를 안 바꿨으면 `1f2c61d6f8dd5e42`
 - 수정이 기기에 퍼지려면 릴리스가 필요하다(사람 승인). 원장 pending 에 릴리스 항목이 없었다(제목·task_ref 에서 «릴리스|release|3.0.24~29» grep, 0건) · task_ref: infinite-clipboard::release-error-events-uuid-fix
   ⛳착수: 다음 릴리스(3.0.24 이상)에 커밋 `963fb5a` 포함 → 배포 뒤 win-lazy-fetch 계열이 새 서명 `1f2c61d6f8dd5e42` 하나로 모이는지 다음 수집 회차에서 확인
 
