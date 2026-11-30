@@ -48,6 +48,7 @@ from typing import Optional
 from core.lazy_clipboard import (
     LazyClipboardProvider, FetchedContent, FetchCallback,
     KIND_FILE, KIND_IMAGE, OwnerThreadCall, OwnerThreadBusy,
+    log_fetch_exception,
 )
 # 모니터(WindowsClipboardHandler)와 OpenClipboard 경합을 직렬화하는 프로세스 전역 락.
 # clipboard_manager 는 비-Windows 안전하게 import 되고 lazy_win 보다 먼저 로드돼 있다.
@@ -393,7 +394,7 @@ class WindowsLazyProvider(LazyClipboardProvider):
             try:
                 fetched = cb(offer.get("offer_id"))
             except Exception as e:
-                logger.warning(f"Windows lazy fetch 실패 — 미제공(→fallback): {e}")
+                log_fetch_exception(logger, "Windows", "미제공", e)
                 return
             with self._lock:
                 if self._offer is offer:  # fetch 중 supersede 안 됐으면 캐시
