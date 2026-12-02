@@ -2,10 +2,10 @@
 Infinite Clipboard 설정 창 — S4 리뉴얼 (Terminal Calm 방향성).
 
 Refactoring UI 7원칙 + Design Craft + Interface Micro-Details 적용:
-- 4섹션 그룹핑 (연결 / 인증 / 기기 / 자동 실행)
+- 3섹션 그룹핑 (연결 / 받기 / 일반) + 서버 모드 전용 입력값 카드
 - Whisper borders (rgba alpha 0.06) 로 깊이 표현
-- Signature: 상태색이 앱 전체를 물들임 (Tailscale 상태 dot + Auto 버튼 색)
-- 한국어 라벨 통일 (Mode→모드, PIN→인증 키 등)
+- Signature: 상태색이 앱 전체를 물들임 (Tailscale 상태 dot + 피어 선택 버튼 색)
+- 한국어 라벨 통일 및 내부 용어 제거
 """
 
 import os
@@ -87,7 +87,7 @@ def _detect_tailscale_peers() -> list[dict]:
 
 
 class SettingsWindow(customtkinter.CTkToplevel):
-    """설정 창 — 4섹션 그룹핑."""
+    """설정 창 — 연결 / 받기 / 일반 3섹션 그룹핑."""
 
     _MODE_TO_KR = {"server": "서버", "client": "클라이언트"}
     _MODE_TO_EN = {"서버": "server", "클라이언트": "client"}
@@ -106,8 +106,11 @@ class SettingsWindow(customtkinter.CTkToplevel):
     _POLICY_ORDER = ["덮어쓰기", "건너뛰기", "시점 추가", "번호 추가"]
     # A7(2026-09-28): 폼 라벨 전체(한국어 원문 키). 가장 넓은 번역 라벨 폭으로
     # 모든 FormRow 의 라벨 열을 맞춘다 — 영어는 80px 고정을 넘어 행마다 입력 열이 어긋났다.
-    _FORM_LABELS = ["모드", "호스트", "포트", "노출", "인증 키", "이름", "저장 경로",
-                    "충돌 처리", "임시 정리", "자동 수신 문턱", "언어"]
+    _FORM_LABELS = [
+        "모드", "호스트", "포트", "접속 허용 범위", "인증 키",
+        "저장 경로", "충돌 처리", "임시 파일 보관", "자동 받기 크기 제한",
+        "기기 이름", "언어",
+    ]
     # 설명 캡션 줄바꿈 폭(기본 창 500px 의 카드 안쪽 폭 기준) — 예전엔 wraplength 가
     # 없어 긴 영어 캡션이 오른쪽에서 잘렸다("…Transfers windo").
     _CAPTION_WRAP = 380
@@ -193,7 +196,7 @@ class SettingsWindow(customtkinter.CTkToplevel):
         self._ts_badge = Badge(header, text=tr("Tailscale 확인 중…", self._lang), variant="muted")
         self._ts_badge.pack(side="right")
 
-        # ── 섹션 1. 연결 ──
+        # ── 섹션 1. 연결 (모드·호스트·포트·접속 허용·인증) ──
         self._sec_conn = SectionCard(container)
         self._sec_conn.pack(fill="x", pady=(0, t.SP[3]))
         self._build_section_connection(self._sec_conn, config)
@@ -202,20 +205,15 @@ class SettingsWindow(customtkinter.CTkToplevel):
         self._pairing_card = SectionCard(container)
         self._build_server_pairing_card(self._pairing_card, config)
 
-        # ── 섹션 2. 인증 ──
-        sec_auth = SectionCard(container)
-        sec_auth.pack(fill="x", pady=(0, t.SP[3]))
-        self._build_section_auth(sec_auth, config)
+        # ── 섹션 2. 받기 (저장 경로·충돌·보관·자동 받기) ──
+        self._sec_receive = SectionCard(container)
+        self._sec_receive.pack(fill="x", pady=(0, t.SP[3]))
+        self._build_section_receive(self._sec_receive, config)
 
-        # ── 섹션 3. 기기 ──
-        sec_dev = SectionCard(container)
-        sec_dev.pack(fill="x", pady=(0, t.SP[3]))
-        self._build_section_device(sec_dev, config)
-
-        # ── 섹션 4. 자동 실행 ──
-        sec_auto = SectionCard(container)
-        sec_auto.pack(fill="x", pady=(0, t.SP[4]))
-        self._build_section_autostart(sec_auto)
+        # ── 섹션 3. 일반 (기기 이름·언어·자동 실행·업데이트·오류 기록) ──
+        self._sec_general = SectionCard(container)
+        self._sec_general.pack(fill="x", pady=(0, t.SP[4]))
+        self._build_section_general(self._sec_general, config)
 
         # 초기 모드 상태 반영 (표시값과 동일하게 번역된 라벨로 호출)
         self._on_mode_changed(
@@ -272,7 +270,13 @@ class SettingsWindow(customtkinter.CTkToplevel):
 
     def _build_section_connection(self, parent, config):
         inner = self._section_inner(parent)
-        SectionHeader(inner, title=tr("연결", self._lang)).pack(fill="x", pady=(0, t.SP[3]))
+        conn_header = customtkinter.CTkFrame(inner, fg_color="transparent")
+        conn_header.pack(fill="x", pady=(0, t.SP[3]))
+        SectionHeader(conn_header, title=tr("연결", self._lang)).pack(side="left")
+        self._auth_copy_feedback = customtkinter.CTkLabel(
+            conn_header, text="", font=t.FONT_META, text_color=t.signal_ok,
+        )
+        self._auth_copy_feedback.pack(side="right")
 
         # 모드 — 표시값은 번역, 내부 로직은 _MODE_TO_KR/EN(한국어 키) 유지
         initial_mode = self._MODE_TO_KR.get(config.mode, "클라이언트")
@@ -325,25 +329,29 @@ class SettingsWindow(customtkinter.CTkToplevel):
             border_color=t.whisper_line, border_width=1,
         )
 
-        # 포트
-        row_port = FormRow(inner, tr("포트", self._lang), label_width=self._label_width)
-        self._port_entry = self._make_entry(row_port)
+        # 포트 — 조용히 키 입력을 막는 validate="key" 대신 인라인 검증으로 오류 표시
+        self._row_port = FormRow(inner, tr("포트", self._lang), label_width=self._label_width)
+        self._port_entry = self._make_entry(self._row_port)
         self._port_entry.pack(side="left", fill="x", expand=True)
         self._port_entry.insert(0, str(config.port))
-        self._port_entry.configure(
-            validate="key", validatecommand=(self.register(self._validate_port), "%P"),
-        )
-        self._port_entry.bind("<KeyRelease>", lambda _e=None: self._refresh_pairing_card(), add="+")
-        self._port_entry.bind("<FocusOut>", lambda _e=None: self._refresh_pairing_card(), add="+")
-        row_port.pack(fill="x", pady=(0, t.SP[2]))
+        self._port_entry.bind("<KeyRelease>", self._on_port_changed, add="+")
+        self._port_entry.bind("<FocusOut>", self._on_port_changed, add="+")
+        self._row_port.pack(fill="x", pady=(0, t.SP[2]))
 
-        # v2.2 R2: 서버 bind 주소 (Server 모드 전용)
+        self._port_error_label = customtkinter.CTkLabel(
+            inner, text="", font=t.FONT_META, text_color=t.signal_fail,
+            anchor="w",
+            wraplength=max(220, self._CAPTION_WRAP - self._label_width - t.SP[3]),
+            justify="left",
+        )
+
+        # v2.2 R2: 서버 접속 허용 범위 (서버 모드 전용 — 클라이언트 모드에서는 완전히 숨김)
         # "" → Tailscale 자동 (미감지 시 0.0.0.0 fallback) / "0.0.0.0" → 모든 인터페이스
         initial_bind = self._BIND_TO_KR.get(config.bind_address, "Tailscale 자동")
         self._bind_var = customtkinter.StringVar(value=tr(initial_bind, self._lang))
-        row_bind = FormRow(inner, tr("노출", self._lang), label_width=self._label_width)
+        self._row_bind = FormRow(inner, tr("접속 허용 범위", self._lang), label_width=self._label_width)
         self._bind_seg = customtkinter.CTkSegmentedButton(
-            row_bind, values=[tr("Tailscale 자동", self._lang), tr("모든 인터페이스", self._lang)],
+            self._row_bind, values=[tr("Tailscale 자동", self._lang), tr("모든 인터페이스", self._lang)],
             variable=self._bind_var,
             height=30,
             selected_color=t.signal_ok,
@@ -356,7 +364,6 @@ class SettingsWindow(customtkinter.CTkToplevel):
             command=self._update_bind_warning,
         )
         self._bind_seg.pack(side="left", fill="x", expand=True)
-        row_bind.pack(fill="x")
 
         # M1: "모든 인터페이스" 선택 시 평문 프로토콜 스니핑 위험을 opt-in
         # 시점에 바로 보여준다 (로그만으로는 사용자가 결정 전에 못 봄).
@@ -365,7 +372,56 @@ class SettingsWindow(customtkinter.CTkToplevel):
             font=t.FONT_META, text_color=t.signal_wait, anchor="w",
             wraplength=self._CAPTION_WRAP, justify="left",
         )
-        self._update_bind_warning(tr(initial_bind, self._lang))
+
+        # 인증 키 + 눈 아이콘 버튼 + 복사 버튼
+        self._row_key = FormRow(inner, tr("인증 키", self._lang), label_width=self._label_width)
+        self._auth_entry = self._make_entry(self._row_key, font=t.FONT_MONO)
+        self._auth_entry.pack(side="left", fill="x", expand=True, padx=(0, t.SP[1]))
+        self._auth_entry.insert(0, config.auth_key)
+        self._auth_entry.configure(show="•")
+        self._auth_entry.bind("<KeyRelease>", lambda _e=None: self._refresh_pairing_card(), add="+")
+        self._auth_entry.bind("<FocusOut>", lambda _e=None: self._refresh_pairing_card(), add="+")
+        self._pin_visible = False
+        self._eye_btn = IconButton(
+            self._row_key, icon_name="eye",
+            command=self._toggle_pin_visibility,
+            tooltip=tr("인증 키 표시/숨기기", self._lang),
+        )
+        self._eye_btn.pack(side="left", padx=(0, t.SP[1]))
+        self._copy_key_btn = IconButton(
+            self._row_key, icon_name="copy",
+            command=self._copy_auth_key,
+            tooltip=tr("인증 키 복사", self._lang),
+        )
+        self._copy_key_btn.pack(side="left")
+        self._row_key.pack(fill="x", pady=(0, t.SP[2]))
+
+        # M4: 과거 라벨 "Tailscale 자동 인증"은 이 설정이 실제로는 인증을
+        # 우회/완화하지 않는데도(HMAC 은 항상 필수) 그렇게 암시해 혼동을 줬다.
+        # 실제 효과는 접속 peer 가 Tailscale IP 대역이면 로그 한 줄을 남기는
+        # 것뿐 — 라벨/캡션으로 정확히 표기.
+        self._trust_var = customtkinter.BooleanVar(value=config.tailscale_trust)
+        trust_row = customtkinter.CTkFrame(inner, fg_color="transparent")
+        icon_lbl = load_icon("shield-check", size=16, color="dim")
+        if icon_lbl is not None:
+            customtkinter.CTkLabel(trust_row, text="", image=icon_lbl).pack(side="left", padx=(0, t.SP[2] - 2))
+        customtkinter.CTkSwitch(
+            trust_row,
+            text=tr("Tailscale 피어 로그 표시", self._lang),
+            variable=self._trust_var, onvalue=True, offvalue=False,
+            text_color=t.terminal_text,
+            font=t.FONT_BODY,
+            progress_color=t.signal_ok,
+            button_color=t.terminal_text,
+            button_hover_color=t.ZINC[50],
+            fg_color=t.relay_raised,
+        ).pack(side="left", fill="x", expand=True)
+        trust_row.pack(fill="x")
+        customtkinter.CTkLabel(
+            inner, text=tr("인증에는 영향 없음 — HMAC 은 항상 필수", self._lang),
+            font=t.FONT_META, text_color=t.spool_dim, anchor="w",
+            wraplength=self._CAPTION_WRAP, justify="left",
+        ).pack(fill="x")
 
     def _build_server_pairing_card(self, parent, config) -> None:
         """서버 모드 전용 — 다른 PC(클라이언트)에 입력해야 할 값을 한눈에 보고 복사."""
@@ -440,76 +496,9 @@ class SettingsWindow(customtkinter.CTkToplevel):
         self._srv_key_copy_btn.pack(side="left")
         row_srv_key.pack(fill="x")
 
-    def _build_section_auth(self, parent, config):
+    def _build_section_receive(self, parent, config):
         inner = self._section_inner(parent)
-        auth_header = customtkinter.CTkFrame(inner, fg_color="transparent")
-        auth_header.pack(fill="x", pady=(0, t.SP[3]))
-        SectionHeader(auth_header, title=tr("인증", self._lang)).pack(side="left")
-        self._auth_copy_feedback = customtkinter.CTkLabel(
-            auth_header, text="", font=t.FONT_META, text_color=t.signal_ok,
-        )
-        self._auth_copy_feedback.pack(side="right")
-
-        # 인증 키 + 눈 아이콘 버튼 + 복사 버튼
-        row_key = FormRow(inner, tr("인증 키", self._lang), label_width=self._label_width)
-        self._auth_entry = self._make_entry(row_key, font=t.FONT_MONO)
-        self._auth_entry.pack(side="left", fill="x", expand=True, padx=(0, t.SP[1]))
-        self._auth_entry.insert(0, config.auth_key)
-        self._auth_entry.configure(show="•")
-        self._auth_entry.bind("<KeyRelease>", lambda _e=None: self._refresh_pairing_card(), add="+")
-        self._auth_entry.bind("<FocusOut>", lambda _e=None: self._refresh_pairing_card(), add="+")
-        self._pin_visible = False
-        self._eye_btn = IconButton(
-            row_key, icon_name="eye",
-            command=self._toggle_pin_visibility,
-            tooltip=tr("인증 키 표시/숨기기", self._lang),
-        )
-        self._eye_btn.pack(side="left", padx=(0, t.SP[1]))
-        self._copy_key_btn = IconButton(
-            row_key, icon_name="copy",
-            command=self._copy_auth_key,
-            tooltip=tr("인증 키 복사", self._lang),
-        )
-        self._copy_key_btn.pack(side="left")
-        row_key.pack(fill="x", pady=(0, t.SP[2]))
-
-        # M4: 과거 라벨 "Tailscale 자동 인증"은 이 설정이 실제로는 인증을
-        # 우회/완화하지 않는데도(HMAC 은 항상 필수) 그렇게 암시해 혼동을 줬다.
-        # 실제 효과는 접속 peer 가 Tailscale IP 대역이면 로그 한 줄을 남기는
-        # 것뿐 — 라벨/캡션으로 정확히 표기.
-        self._trust_var = customtkinter.BooleanVar(value=config.tailscale_trust)
-        trust_row = customtkinter.CTkFrame(inner, fg_color="transparent")
-        icon_lbl = load_icon("shield-check", size=16, color="dim")
-        if icon_lbl is not None:
-            customtkinter.CTkLabel(trust_row, text="", image=icon_lbl).pack(side="left", padx=(0, t.SP[2] - 2))
-        customtkinter.CTkSwitch(
-            trust_row,
-            text=tr("Tailscale 피어 로그 표시", self._lang),
-            variable=self._trust_var, onvalue=True, offvalue=False,
-            text_color=t.terminal_text,
-            font=t.FONT_BODY,
-            progress_color=t.signal_ok,
-            button_color=t.terminal_text,
-            button_hover_color=t.ZINC[50],
-            fg_color=t.relay_raised,
-        ).pack(side="left", fill="x", expand=True)
-        trust_row.pack(fill="x")
-        customtkinter.CTkLabel(
-            inner, text=tr("인증에는 영향 없음 — HMAC 은 항상 필수", self._lang),
-            font=t.FONT_META, text_color=t.spool_dim, anchor="w",
-            wraplength=self._CAPTION_WRAP, justify="left",
-        ).pack(fill="x", pady=(0, t.SP[2]))
-
-    def _build_section_device(self, parent, config):
-        inner = self._section_inner(parent)
-        SectionHeader(inner, title=tr("기기", self._lang)).pack(fill="x", pady=(0, t.SP[3]))
-
-        # 이름
-        row_name = FormRow(inner, tr("이름", self._lang), label_width=self._label_width)
-        self._name_entry = self._make_entry(row_name)
-        self._name_entry.pack(side="left", fill="x", expand=True)
-        self._name_entry.insert(0, config.device_name)
-        row_name.pack(fill="x", pady=(0, t.SP[2]))
+        SectionHeader(inner, title=tr("받기", self._lang)).pack(fill="x", pady=(0, t.SP[3]))
 
         # 저장 경로 + 폴더 아이콘 버튼
         row_path = FormRow(inner, tr("저장 경로", self._lang), label_width=self._label_width)
@@ -544,36 +533,43 @@ class SettingsWindow(customtkinter.CTkToplevel):
         self._policy_seg.pack(side="left", fill="x", expand=True)
         row_policy.pack(fill="x", pady=(0, t.SP[2]))
 
-        # v2.3 audit P2: staging TTL + 즉시 정리 버튼.
-        row_ttl = FormRow(inner, tr("임시 정리", self._lang), label_width=self._label_width)
-        self._ttl_entry = self._make_entry(row_ttl, font=t.FONT_MONO)
+        # v2.3 audit P2: 임시 파일 보관 시간(staging TTL) + 즉시 정리 버튼 + 인라인 검증.
+        self._row_ttl = FormRow(inner, tr("임시 파일 보관", self._lang), label_width=self._label_width)
+        self._ttl_entry = self._make_entry(self._row_ttl, font=t.FONT_MONO)
         self._ttl_entry.configure(width=70)
         self._ttl_entry.pack(side="left", padx=(0, t.SP[1]))
         self._ttl_entry.insert(0, str(config.staging_ttl_hours))
+        self._ttl_entry.bind("<KeyRelease>", self._on_ttl_changed, add="+")
+        self._ttl_entry.bind("<FocusOut>", self._on_ttl_changed, add="+")
         customtkinter.CTkLabel(
-            row_ttl, text=tr("시간 후", self._lang),
+            self._row_ttl, text=tr("시간", self._lang),
             font=t.FONT_LABEL,
             text_color=t.spool_label,
-        ).pack(side="left", padx=(0, t.SP[3]))
+        ).pack(side="left", padx=(0, t.SP[2]))
+        clean_text = tr("지금 정리", self._lang)
+        clean_btn_w = max(84, measure_text_width(self, (t.FAMILY, 12, "normal"), [clean_text]) + 24)
         SecondaryButton(
-            row_ttl, text=tr("지금 정리", self._lang),
+            self._row_ttl, text=clean_text, width=clean_btn_w,
             command=self._cleanup_staging_now,
         ).pack(side="right")
-        row_ttl.pack(fill="x")
+        self._row_ttl.pack(fill="x", pady=(0, t.SP[2]))
 
-        # 2026-07-12 mac-studio 오딧 #3: lazy_paste(config.py) 가 GUI 에
-        # 노출 안 돼 settings.json 직접 편집이 필요했던 문제. 클라이언트별
-        # 독립 설정 — mesh 전체 authoritative sync(별도 MSG_CONFIG_SYNC
-        # 프로토콜 확장 필요, 비긴급)는 mac-studio 도 제안만 했고 이번 범위
-        # 밖. ON=paste 트리거 시 자동 수신(lazy), OFF(기본값)=전송창 [받기]
-        # 버튼으로만 수신(explicit) — 함정 #28 참조.
+        self._ttl_error_label = customtkinter.CTkLabel(
+            inner, text="", font=t.FONT_META, text_color=t.signal_fail,
+            anchor="w",
+            wraplength=max(220, self._CAPTION_WRAP - self._label_width - t.SP[3]),
+            justify="left",
+        )
+
+        # 2026-07-12 mac-studio 오딧 #3: lazy_paste 스위치.
+        # ON=붙여넣기 시 자동 받기, OFF(기본값)=전송창 [받기] 버튼으로만 수신 — 함정 #28 참조.
         self._lazy_paste_var = customtkinter.BooleanVar(value=config.lazy_paste)
         lazy_row = customtkinter.CTkFrame(inner, fg_color="transparent")
         lazy_icon = load_icon("inbox", size=16, color="dim")
         if lazy_icon is not None:
             customtkinter.CTkLabel(lazy_row, text="", image=lazy_icon).pack(side="left", padx=(0, t.SP[2] - 2))
         customtkinter.CTkSwitch(
-            lazy_row, text=tr("자동 붙여넣기 수신(lazy)", self._lang),
+            lazy_row, text=tr("붙여넣기 시 자동 받기", self._lang),
             variable=self._lazy_paste_var, onvalue=True, offvalue=False,
             text_color=t.terminal_text,
             font=t.FONT_BODY,
@@ -587,35 +583,62 @@ class SettingsWindow(customtkinter.CTkToplevel):
             inner, text=tr("켜면 붙여넣기 시 자동 수신, 끄면 전송창 [받기] 버튼으로만 수신", self._lang),
             font=t.FONT_META, text_color=t.spool_dim, anchor="w",
             wraplength=self._CAPTION_WRAP, justify="left",
-        ).pack(fill="x", pady=(0, t.SP[2]))
+        ).pack(fill="x", pady=(0, t.SP[2]) if platform.system() == "Darwin" else (0, 0))
+
         if platform.system() == "Darwin":
             # 2026-07-12 함정 #40: macOS 는 진짜 paste 와 Finder 자동 peek 을 구분할
-            # 공개 API가 없어(NotebookLM 55소스 리서치로 확정) 이 스위치를 켜면 다른
-            # 기기에서 파일을 복사만 해도(Mac 에서 붙여넣지 않아도) 자동 수신된다.
-            # 아래 문턱 이상은 명시 [받기] 로 폴백해 대역폭/전송창 노출은 막지만,
-            # 그 미만 작은 파일은 이 경고가 유일한 방어선이다.
+            # 공개 API가 없어 이 스위치를 켜면 다른 기기에서 복사만 해도 자동 수신된다.
             customtkinter.CTkLabel(
                 inner, text=tr(
                     "macOS 주의: 다른 기기가 복사만 해도(Mac에서 붙여넣지 않아도) "
-                    "아래 문턱 미만 파일은 자동 수신됩니다 — macOS API 제약(플랫폼 한계)",
+                    "아래 크기 미만 파일은 자동 수신됩니다 — macOS API 제약(플랫폼 한계)",
                     self._lang,
                 ),
                 font=t.FONT_META, text_color=t.signal_wait, anchor="w",
                 wraplength=self._CAPTION_WRAP, justify="left",
             ).pack(fill="x", pady=(0, t.SP[2]))
 
-            # 2026-07-12 mac-studio 실사용 피드백: 하드코딩 10MB 가 너무 자주 걸려
-            # 불편하다는 의견 반영 — 사용자가 직접 문턱을 정하게 노출(기본 100MB).
-            row_lazy_threshold = FormRow(inner, tr("자동 수신 문턱", self._lang), label_width=self._label_width)
-            self._lazy_threshold_entry = self._make_entry(row_lazy_threshold, font=t.FONT_MONO)
+            # 2026-07-12 mac-studio 실사용 피드백: 사용자가 자동 받기 크기 제한을 정함(기본 100MB).
+            self._row_lazy_threshold = FormRow(
+                inner, tr("자동 받기 크기 제한", self._lang), label_width=self._label_width,
+            )
+            self._lazy_threshold_entry = self._make_entry(self._row_lazy_threshold, font=t.FONT_MONO)
             self._lazy_threshold_entry.configure(width=70)
             self._lazy_threshold_entry.pack(side="left", padx=(0, t.SP[1]))
             self._lazy_threshold_entry.insert(0, str(config.lazy_size_threshold_mb))
+            self._lazy_threshold_entry.bind(
+                "<KeyRelease>", lambda _e=None: self._validate_threshold_field(), add="+",
+            )
+            self._lazy_threshold_entry.bind(
+                "<FocusOut>", lambda _e=None: self._validate_threshold_field(), add="+",
+            )
             customtkinter.CTkLabel(
-                row_lazy_threshold, text=tr("MB 이상은 [받기]로 전환", self._lang),
+                self._row_lazy_threshold, text=tr("MB 이상은 [받기]로 전환", self._lang),
                 font=t.FONT_LABEL, text_color=t.spool_label,
             ).pack(side="left", padx=(0, t.SP[3]))
-            row_lazy_threshold.pack(fill="x", pady=(0, t.SP[2]))
+            self._row_lazy_threshold.pack(fill="x")
+
+            self._lazy_threshold_error_label = customtkinter.CTkLabel(
+                inner, text="", font=t.FONT_META, text_color=t.signal_fail,
+                anchor="w",
+                wraplength=max(220, self._CAPTION_WRAP - self._label_width - t.SP[3]),
+                justify="left",
+            )
+
+    def _build_section_general(self, parent, config):
+        from core.autostart import (
+            is_enabled as _autostart_is_enabled,
+            is_supported as _autostart_is_supported,
+        )
+        inner = self._section_inner(parent)
+        SectionHeader(inner, title=tr("일반", self._lang)).pack(fill="x", pady=(0, t.SP[3]))
+
+        # 기기 이름
+        row_name = FormRow(inner, tr("기기 이름", self._lang), label_width=self._label_width)
+        self._name_entry = self._make_entry(row_name)
+        self._name_entry.pack(side="left", fill="x", expand=True)
+        self._name_entry.insert(0, config.device_name)
+        row_name.pack(fill="x", pady=(0, t.SP[2]))
 
         # 언어 선택 — 재시작 시 전 창/트레이/알림에 적용. 언어명(autonym)은
         # 현재 언어와 무관하게 항상 그대로 표기하므로 tr() 로 감싸지 않는다.
@@ -633,21 +656,14 @@ class SettingsWindow(customtkinter.CTkToplevel):
             text_color=t.terminal_text,
             font=(t.FAMILY, 12, "bold"),
         ).pack(side="left", fill="x", expand=True)
-        row_lang.pack(fill="x", pady=(t.SP[2], 0))
+        row_lang.pack(fill="x")
         customtkinter.CTkLabel(
             inner, text=tr("재시작 후 적용됩니다", self._lang),
             font=t.FONT_META, text_color=t.spool_dim, anchor="w",
             wraplength=self._CAPTION_WRAP, justify="left",
-        ).pack(fill="x", pady=(t.SP[1], 0))
+        ).pack(fill="x", pady=(t.SP[1], t.SP[2]))
 
-    def _build_section_autostart(self, parent):
-        from core.autostart import (
-            is_enabled as _autostart_is_enabled,
-            is_supported as _autostart_is_supported,
-        )
-        inner = self._section_inner(parent)
-        SectionHeader(inner, title=tr("자동 실행", self._lang)).pack(fill="x", pady=(0, t.SP[3]))
-
+        # OS 시작 시 자동 실행
         self._autostart_var = customtkinter.BooleanVar(
             value=_autostart_is_enabled() if _autostart_is_supported() else False,
         )
@@ -708,19 +724,17 @@ class SettingsWindow(customtkinter.CTkToplevel):
         """v2.3 audit P2: "지금 정리" 버튼 콜백.
 
         settings 창은 별도 프로세스이므로 main 프로세스 상태와 무관하게 직접
-        cleanup_staging_dir 호출. 사용자가 막 입력한 TTL 값을 즉시 반영
-        (저장 안 했어도 dry-run 처럼 동작). 잘못된 값은 24 폴백.
+        cleanup_staging_dir 호출. 입력값이 유효하지 않으면 인라인 오류를 띄우고 중단한다.
         """
+        ttl = self._validate_ttl_field()
+        if ttl is None:
+            self._ttl_entry.focus_set()
+            return
         from tkinter import messagebox
         try:
             from core.file_transfer import cleanup_staging_dir, format_size
             import tempfile
             from pathlib import Path
-            ttl_text = self._ttl_entry.get().strip()
-            if ttl_text.isdigit() and 1 <= int(ttl_text) <= 720:
-                ttl = int(ttl_text)
-            else:
-                ttl = 24
             staging = Path(tempfile.gettempdir()) / "ic_clipboard"
             deleted, freed = cleanup_staging_dir(staging, ttl)
             if deleted == 0:
@@ -778,8 +792,11 @@ class SettingsWindow(customtkinter.CTkToplevel):
                 state="disabled", fg_color=t.tray_bg, text_color=t.spool_mute,
             )
             self._hide_peer_picker()
-            # v2.2 R2: server 모드일 때만 bind 옵션 활성
+            # v2.2 R2: 서버 모드일 때만 접속 허용 범위 행 + 경고 + 다른 PC 입력값 카드 표시
             self._bind_seg.configure(state="normal")
+            if self._row_bind.winfo_manager() != "pack":
+                self._row_bind.pack(fill="x", pady=(0, t.SP[2]), before=self._row_key)
+            self._update_bind_warning(self._bind_var.get())
             self._refresh_pairing_card()
             self._pairing_card.pack(fill="x", pady=(0, t.SP[3]), after=self._sec_conn)
         else:
@@ -791,16 +808,21 @@ class SettingsWindow(customtkinter.CTkToplevel):
                 hover_color=t.signal_ok_hi if has_peers else t.whisper_line_hi,
                 text_color=t.tray_bg if has_peers else t.terminal_text,
             )
-            # client 모드: bind 옵션 비활성 (의미 없음) + 서버 입력값 카드 숨김
-            self._bind_seg.configure(state="disabled")
+            # 클라이언트 모드: 서버 전용 접속 허용 범위 행·경고 + 입력값 카드 완전 숨김
+            self._bind_warning.pack_forget()
+            self._row_bind.pack_forget()
             self._pairing_card.pack_forget()
 
     def _update_bind_warning(self, selected: str) -> None:
-        """M1: "모든 인터페이스" 선택 시에만 평문 프로토콜 경고 캡션 표시."""
-        if selected == tr("모든 인터페이스", self._lang):
-            self._bind_warning.pack(fill="x", pady=(t.SP[1], 0))
+        """M1: 서버 모드에서 "모든 인터페이스" 선택 시에만 평문 프로토콜 경고 캡션 표시."""
+        is_server = self._mode_var.get() == tr("서버", self._lang)
+        if is_server and selected == tr("모든 인터페이스", self._lang):
+            self._row_bind.pack_configure(pady=(0, t.SP[1]))
+            self._bind_warning.pack(fill="x", pady=(0, t.SP[2]), after=self._row_bind)
         else:
             self._bind_warning.pack_forget()
+            if self._row_bind.winfo_manager() == "pack":
+                self._row_bind.pack_configure(pady=(0, t.SP[2]))
 
     def _toggle_peer_picker(self) -> None:
         """피어 선택 패널을 열거나 닫는다. 열 때 백그라운드에서 피어 목록을 새로 고친다."""
@@ -962,8 +984,9 @@ class SettingsWindow(customtkinter.CTkToplevel):
             )
             self._srv_ip_copy_btn.configure(state="disabled")
 
-        port_val = self._port_entry.get().strip() or str(self._config.port)
-        self._srv_port_label.configure(text=port_val)
+        valid_port = self._parse_int_in_range(self._port_entry.get(), 1, 65535)
+        self._srv_port_label.configure(text=str(valid_port) if valid_port is not None else "-")
+        self._srv_port_copy_btn.configure(state="normal" if valid_port is not None else "disabled")
 
         key_val = self._auth_entry.get()
         self._srv_key_label.configure(text=key_val if key_val else "-")
@@ -1106,10 +1129,104 @@ class SettingsWindow(customtkinter.CTkToplevel):
             self._path_entry.insert(0, directory)
 
     @staticmethod
-    def _validate_port(value: str) -> bool:
-        return value == "" or value.isdigit()
+    def _parse_int_in_range(raw: str, min_val: int, max_val: int):
+        """ASCII 정수 문자열을 파싱하고 [min_val, max_val] 범위를 검사한다."""
+        text = raw.strip()
+        if not text or not text.isascii() or not text.isdigit():
+            return None
+        val = int(text)
+        if not (min_val <= val <= max_val):
+            return None
+        return val
+
+    def _set_field_error(
+        self,
+        entry,
+        error_label,
+        after_widget,
+        row_widget,
+        error_msg: str,
+        restore_pady: int = 2,
+    ) -> None:
+        """입력 필드의 인라인 오류 라벨과 테두리 색을 갱신한다."""
+        if error_msg:
+            error_label.configure(text=error_msg)
+            row_widget.pack_configure(pady=(0, t.SP[1]))
+            if error_label.winfo_manager() != "pack":
+                error_label.pack(
+                    fill="x",
+                    padx=(self._label_width + t.SP[3], 0),
+                    pady=(0, t.SP[restore_pady]),
+                    after=after_widget,
+                )
+            entry.configure(border_color=t.signal_fail)
+        else:
+            error_label.configure(text="")
+            if error_label.winfo_manager() == "pack":
+                error_label.pack_forget()
+            row_widget.pack_configure(pady=(0, t.SP[restore_pady]))
+            focused = False
+            try:
+                inner_entry = getattr(entry, "_entry", entry)
+                focused = self.focus_get() in (entry, inner_entry)
+            except Exception:
+                focused = False
+            entry.configure(
+                border_color=t.INPUT["border_color_focus"] if focused else t.INPUT["border_color"]
+            )
+
+    def _validate_port_field(self):
+        val = self._parse_int_in_range(self._port_entry.get(), 1, 65535)
+        msg = "" if val is not None else tr("1~65535 사이의 정수를 입력하세요", self._lang)
+        self._set_field_error(
+            self._port_entry, self._port_error_label, self._row_port, self._row_port, msg,
+        )
+        return val
+
+    def _validate_ttl_field(self):
+        val = self._parse_int_in_range(self._ttl_entry.get(), 1, 720)
+        msg = "" if val is not None else tr("1~720 사이의 정수를 입력하세요", self._lang)
+        self._set_field_error(
+            self._ttl_entry, self._ttl_error_label, self._row_ttl, self._row_ttl, msg,
+        )
+        return val
+
+    def _validate_threshold_field(self):
+        if not hasattr(self, "_lazy_threshold_entry"):
+            return self._config.lazy_size_threshold_mb
+        val = self._parse_int_in_range(self._lazy_threshold_entry.get(), 1, 10240)
+        msg = "" if val is not None else tr("1~10240 사이의 정수를 입력하세요", self._lang)
+        self._set_field_error(
+            self._lazy_threshold_entry,
+            self._lazy_threshold_error_label,
+            self._row_lazy_threshold,
+            self._row_lazy_threshold,
+            msg,
+            restore_pady=0,
+        )
+        return val
+
+    def _on_port_changed(self, _e=None) -> None:
+        self._validate_port_field()
+        self._refresh_pairing_card()
+
+    def _on_ttl_changed(self, _e=None) -> None:
+        self._validate_ttl_field()
 
     def _save(self) -> None:
+        # 저장 전 모든 보이는 숫자 입력값 검증 — 오류가 있으면 인라인 문구 표시 후 저장 차단
+        port_val = self._validate_port_field()
+        ttl_val = self._validate_ttl_field()
+        threshold_val = self._validate_threshold_field()
+        if port_val is None or ttl_val is None or threshold_val is None:
+            if port_val is None:
+                self._port_entry.focus_set()
+            elif ttl_val is None:
+                self._ttl_entry.focus_set()
+            elif hasattr(self, "_lazy_threshold_entry"):
+                self._lazy_threshold_entry.focus_set()
+            return
+
         # 표시값(번역됨) → 한국어 키 역매핑. _MODE_TO_EN/_BIND_TO_EN/_POLICY_TO_EN
         # (한국어 키 → config 값) 은 SSOT 로 그대로 재사용한다.
         mode_disp_to_kr = {tr(kr, self._lang): kr for kr in self._MODE_TO_EN}
@@ -1120,9 +1237,7 @@ class SettingsWindow(customtkinter.CTkToplevel):
         if host_val:
             self._config.server_host = host_val
 
-        port_text = self._port_entry.get().strip()
-        if port_text.isdigit():
-            self._config.port = int(port_text)
+        self._config.port = port_val
 
         self._config.auth_key = self._auth_entry.get()
         self._config.tailscale_trust = self._trust_var.get()
@@ -1139,10 +1254,7 @@ class SettingsWindow(customtkinter.CTkToplevel):
         self._config.file_conflict_policy = self._POLICY_TO_EN.get(
             policy_kr, "rename_with_counter",
         )
-        # v2.3 audit P2: staging TTL. 잘못된 입력이면 _validate_and_clamp 가 보정.
-        ttl_text = self._ttl_entry.get().strip()
-        if ttl_text.isdigit():
-            self._config.staging_ttl_hours = int(ttl_text)
+        self._config.staging_ttl_hours = ttl_val
 
         # 2026-07-12 mac-studio 오딧 #3: lazy_paste 스위치 반영
         self._config.lazy_paste = bool(self._lazy_paste_var.get())
@@ -1151,11 +1263,9 @@ class SettingsWindow(customtkinter.CTkToplevel):
         # 2026-11-27 에러 로그(d1) 옵트인
         self._config.collect_error_logs = bool(self._collect_logs_var.get())
 
-        # 2026-07-12: 자동 수신 문턱(macOS 전용 위젯 — Darwin 아니면 속성 자체가 없음)
+        # 2026-07-12: 자동 받기 크기 제한(macOS 전용 위젯 — Darwin 아니면 속성 자체가 없음)
         if hasattr(self, "_lazy_threshold_entry"):
-            threshold_text = self._lazy_threshold_entry.get().strip()
-            if threshold_text.isdigit():
-                self._config.lazy_size_threshold_mb = int(threshold_text)
+            self._config.lazy_size_threshold_mb = threshold_val
 
         # 언어 — 재시작 시 전 UI 에 적용 ("English"/"한국어" autonym → en/ko)
         self._config.language = "en" if self._lang_var.get() == "English" else "ko"
