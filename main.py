@@ -254,6 +254,10 @@ CLIP_WRITE_RETRY_INTERVAL_SECONDS = 0.25
 # Windows 사용자 붙여넣기 식별 시에도 OS 즉시 훅(등록 직후 0.35초 내)은 차단하는 최소 하한
 HARD_PEEK_GRACE_SECONDS = 0.35
 
+# 소용량 파일/이미지(5MB 이하)는 등록 직후 grace 를 생략해 빠른 Ctrl+C→Ctrl+V 1회 성공 보장.
+# _NOTIFY_SIZE_THRESHOLD(10MB) 미만이라 OS 자동 peek 이 먼저 읽더라도 전송창 팝업/알림이 뜨지 않는다.
+SMALL_FILE_GRACE_BYPASS_BYTES = 5 * 1024 * 1024
+
 # 방금 받은 원격 이미지가 클라우드 클립보드/RDP 로 재압축돼 로컬 복사로 돌아오는 반사 억제 창(초)
 OFFER_ECHO_SUPPRESS_SECONDS = 10.0
 
@@ -2108,6 +2112,13 @@ class InfiniteClipboard:
         다시 콜백을 호출한다. grace=0 이면 가드 끔(eager). (받기 버튼은 _fetch_offer 직접
         호출이라 grace 무관 — 명시적 수신은 즉시.)
 
+        **소용량 예외(`SMALL_FILE_GRACE_BYPASS_BYTES`, 5 MiB 이하)**:
+        크기가 0 이상 5 MiB 이하인 파일/이미지는 grace 안이라도 즉시 허용한다. Linux Wayland
+        등 호출자 식별이 없는 환경에서 2.0s 고정 대기가 로컬처럼 빠른 Ctrl+C→Ctrl+V 1회를
+        씹히게 하는 체감 문제를 막기 위함이며, 전송창 자동 팝업 임계값(`_NOTIFY_SIZE_THRESHOLD`,
+        10 MB) 미만이라 자동 peek 이 먼저 읽더라도 알림/전송창 없이 캐시만 채워진다.
+        `total_size` 가 누락된 경우에는 보수적으로 기존 grace 를 유지한다.
+
         **macOS 는 이 가드에서 항상 제외된다(함정 #38, 2026-07-11 mac-studio 실기 확정)**:
         `NSPasteboardItem` 의 data provider 콜백은 pasteboard 세대(generation)당 정확히
         1회만 온다 — grace 가 그 유일한 호출을 거부하면 offer 가 영구적으로 죽고(재시도
@@ -2124,24 +2135,37 @@ class InfiniteClipboard:
             with self._offer_lock:
                 offer = self.received_offers.get(offer_id)
                 reg_at = offer.get("_registered_at", 0) if offer else 0
+                total_size = offer.get("total_size") if offer else None
             elapsed = time.time() - reg_at if reg_at else grace
             if reg_at and elapsed < grace:
-                is_user_paste = (
-                    elapsed >= HARD_PEEK_GRACE_SECONDS
-                    and self.lazy_provider is not None
-                    and getattr(self.lazy_provider, "is_likely_user_paste", lambda: False)()
+                is_small_offer = (
+                    isinstance(total_size, (int, float))
+                    and not isinstance(total_size, bool)
+                    and 0 <= total_size <= SMALL_FILE_GRACE_BYPASS_BYTES
                 )
-                if is_user_paste:
+                if is_small_offer:
                     logger.info(
-                        f"[offer] grace 구간 내 사용자 붙여넣기 허용 "
-                        f"({elapsed:.2f}s < {grace:.1f}s) offer={offer_id[:8]}…"
+                        f"[offer] 소용량 grace 생략 즉시 허용 "
+                        f"({format_size(int(total_size))} <= {format_size(SMALL_FILE_GRACE_BYPASS_BYTES)}, "
+                        f"{elapsed:.2f}s < {grace:.1f}s) offer={offer_id[:8]}…"
                     )
                 else:
-                    logger.info(
-                        f"[offer] grace peek 무시 ({elapsed:.2f}s < {grace:.1f}s) "
-                        f"— 전송 안 함 offer={offer_id[:8]}…"
+                    is_user_paste = (
+                        elapsed >= HARD_PEEK_GRACE_SECONDS
+                        and self.lazy_provider is not None
+                        and getattr(self.lazy_provider, "is_likely_user_paste", lambda: False)()
                     )
-                    raise _GracePeek(offer_id)
+                    if is_user_paste:
+                        logger.info(
+                            f"[offer] grace 구간 내 사용자 붙여넣기 허용 "
+                            f"({elapsed:.2f}s < {grace:.1f}s) offer={offer_id[:8]}…"
+                        )
+                    else:
+                        logger.info(
+                            f"[offer] grace peek 무시 ({elapsed:.2f}s < {grace:.1f}s) "
+                            f"— 전송 안 함 offer={offer_id[:8]}…"
+                        )
+                        raise _GracePeek(offer_id)
         try:
             fetched = self._fetch_offer(offer_id)
         except _GracePeek:
