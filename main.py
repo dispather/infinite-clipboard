@@ -231,6 +231,20 @@ FAIL_REASON_INFO = {
     "fetch_empty": ("알 수 없는 오류", True),
 }
 
+
+def _fail_reason_info(reason: str, lang: str) -> tuple[str, bool]:
+    """실패 사유 코드를 lang 에 맞는 사용자 메시지와 재시도 가능 여부로 변환."""
+    raw_message, retryable = FAIL_REASON_INFO.get(reason, FAIL_REASON_INFO["error"])
+    return t(raw_message, lang), retryable
+
+
+def _format_overflow_names(items: list[str], lang: str, limit: int = 3) -> str:
+    """최대 limit 개 이름을 나열하고 초과분은 '외 N개' 로 줄인다."""
+    names = ", ".join(items[:limit])
+    if len(items) > limit:
+        names += f" {t('외 {n}개', lang).format(n=len(items) - limit)}"
+    return names
+
 # 수신 클립보드 쓰기 실패(Windows OpenClipboard 외부 앱 점유 등) 시 백그라운드 재시도 설정
 CLIP_WRITE_RETRY_WINDOW_SECONDS = 3.0
 CLIP_WRITE_RETRY_INTERVAL_SECONDS = 0.25
@@ -474,11 +488,16 @@ class InfiniteClipboard:
             )
             if notify and self.tray:
                 if deleted == 0:
-                    self.tray.notify("임시 파일 정리", "정리할 항목이 없습니다.")
+                    self.tray.notify(
+                        t("임시 파일 정리", self._lang),
+                        t("정리할 항목이 없습니다.", self._lang),
+                    )
                 else:
                     self.tray.notify(
-                        "임시 파일 정리",
-                        f"{deleted}개 삭제 · {format_size(freed)} 회수",
+                        t("임시 파일 정리", self._lang),
+                        t("{deleted}개 삭제 · {size} 회수", self._lang).format(
+                            deleted=deleted, size=format_size(freed),
+                        ),
                     )
         except Exception as e:
             logger.warning(f"staging cleanup 실패: {e}")
@@ -556,11 +575,12 @@ class InfiniteClipboard:
             logger.error(f"서버 시작 실패 (포트 {self.config.port}): {e}")
             self.server = None
             self.connected = False
-            self._startup_error = (
-                f"서버 시작 실패: 포트 {self.config.port}을(를) 사용할 수 없습니다 "
-                f"({e}). 다른 프로그램이 포트를 사용 중이거나 권한이 없을 수 있습니다. "
-                f"설정에서 포트를 변경해보세요."
-            )
+            self._startup_error = t(
+                "서버 시작 실패: 포트 {port}을(를) 사용할 수 없습니다 ({error}). "
+                "다른 프로그램이 포트를 사용 중이거나 권한이 없을 수 있습니다. "
+                "설정에서 포트를 변경해보세요.",
+                self._lang,
+            ).format(port=self.config.port, error=e)
         # 실제 bind IP 는 NetworkServer.start() 가 로깅 (Tailscale 자동 / 0.0.0.0)
 
     def _on_server_client_connected(self, sock, address, name, peer_id):
@@ -1224,7 +1244,7 @@ class InfiniteClipboard:
         entry = {
             "type": content_type,
             "content": content if content_type == "text" else f"[{content_type}]",
-            "preview": self._make_preview(content_type, content),
+            "preview": self._make_preview(content_type, content, lang=self._lang),
             "timestamp": time.time(),
             # 코드 리뷰(2026-07-12, 커밋 49758a0 후속): timestamp 만으로 삭제
             # 대상을 특정하면 두 항목이 같은 time.time() 값을 가질 때(Windows
@@ -1233,6 +1253,8 @@ class InfiniteClipboard:
             # id 로만 매칭한다(_watch_history_delete_requests 참조).
             "id": uuid.uuid4().hex,
         }
+        if content_type == "files" and isinstance(content, list):
+            entry["file_count"] = len(content)
         # H2: 로컬 모니터 스레드(_monitor_clipboard)와 네트워크 수신 스레드가
         # 동시에 호출할 수 있어 mutate+trim+저장을 한 크리티컬 섹션으로 묶는다.
         # 안 그러면 두 insert 사이에 length 체크가 끼어들어 trim 이 틀어지거나,
@@ -1313,17 +1335,17 @@ class InfiniteClipboard:
         return str(_get_config_dir() / "clipboard_history.json")
 
     @staticmethod
-    def _make_preview(content_type, content):
+    def _make_preview(content_type, content, lang: str = "ko"):
         """이력 미리보기 텍스트 생성"""
         if content_type == "text":
             return content[:80] + "..." if len(content) > 80 else content
         elif content_type == "image":
-            return "[이미지]"
+            return t("[이미지]", lang)
         elif content_type == "files":
             if isinstance(content, list):
-                return f"[파일 {len(content)}개]"
-            return "[파일]"
-        return "[알 수 없음]"
+                return t("[파일 {n}개]", lang).format(n=len(content))
+            return t("[파일]", lang)
+        return t("[알 수 없음]", lang)
 
     # ── 파일 전송 처리 ────────────────────────────────────────────────
 
@@ -2026,7 +2048,7 @@ class InfiniteClipboard:
         except Exception:
             with self._offer_lock:
                 offer = self.received_offers.get(offer_id)
-            name = self._offer_display_name(offer) if offer else "파일"
+            name = self._offer_display_name(offer, self._lang) if offer else t("파일", self._lang)
             self._notify(
                 t("받기 실패", self._lang),
                 t("{name} — 원본에서 받을 수 없음 (클립보드 유지)", self._lang).format(name=name),
@@ -2034,15 +2056,17 @@ class InfiniteClipboard:
             raise
 
     @staticmethod
-    def _offer_display_name(offer) -> str:
+    def _offer_display_name(offer, lang: str = "ko") -> str:
         """offer items → 표시 이름 ('a.txt' 또는 'a.txt 외 2개')."""
         if not offer:
-            return "파일"
+            return t("파일", lang)
         items = offer.get("items") or []
         if not items:
-            return "파일"
-        first = items[0].get("name") or "파일"
-        return first if len(items) == 1 else f"{first} 외 {len(items) - 1}개"
+            return t("파일", lang)
+        first = items[0].get("name") or t("파일", lang)
+        if len(items) == 1:
+            return first
+        return f"{first} {t('외 {n}개', lang).format(n=len(items) - 1)}"
 
     @staticmethod
     def _receivable_entry(offer, name) -> dict:
@@ -2062,7 +2086,7 @@ class InfiniteClipboard:
 
     def _add_receivable(self, offer) -> None:
         """받기 fallback 대상 등록 + 알림 + 전송창 갱신용 상태 저장."""
-        name = self._offer_display_name(offer)
+        name = self._offer_display_name(offer, self._lang)
         with self._offer_lock:
             self.receivable_offers[offer["offer_id"]] = self._receivable_entry(offer, name)
         self._save_transfer_state(force=True)
@@ -2148,8 +2172,8 @@ class InfiniteClipboard:
                     dropped += 1
                     continue
                 name = entry.get("name")
-                if not isinstance(name, str) or not name:
-                    name = self._offer_display_name(offer)
+                if offer.get("items") or not isinstance(name, str) or not name or name == "파일":
+                    name = self._offer_display_name(offer, self._lang)
                 self.received_offers[offer["offer_id"]] = offer
                 self.receivable_offers[offer["offer_id"]] = self._receivable_entry(offer, name)
                 restored += 1
@@ -2179,7 +2203,7 @@ class InfiniteClipboard:
         남긴다 — 전송창이 이 타임스탬프 변화를 보고 requested 를 명시적으로
         리셋해 "재시도" 버튼을 다시 활성화한다(M6 재발 없이 재시도 허용).
         """
-        message, _retryable = FAIL_REASON_INFO.get(reason, FAIL_REASON_INFO["error"])
+        message, _retryable = _fail_reason_info(reason, self._lang)
         with self._offer_lock:
             entry = self.receivable_offers.get(offer_id)
             if entry is None:
@@ -2191,7 +2215,7 @@ class InfiniteClipboard:
 
     def _handle_receive_failure(self, offer_id, name, reason) -> None:
         """[받기] 실패 분기 — terminal 은 목록 제거, retryable 은 재시도 가능하게 보존."""
-        message, retryable = FAIL_REASON_INFO.get(reason, FAIL_REASON_INFO["error"])
+        message, retryable = _fail_reason_info(reason, self._lang)
         logger.warning(f"[받기] 실패: offer={offer_id[:8]}… reason={reason} retryable={retryable}")
         if retryable:
             self._mark_receivable_failed(offer_id, reason)
@@ -2279,7 +2303,8 @@ class InfiniteClipboard:
     def _receive_offer_impl(self, offer_id) -> None:
         with self._offer_lock:
             info = self.receivable_offers.get(offer_id)
-        name = info.get("name", "파일") if info else "파일"
+        raw_name = info.get("name") if info else None
+        name = t("파일", self._lang) if not raw_name or raw_name == "파일" else raw_name
         try:
             fetched = self._fetch_offer(offer_id)  # staging 경로 (메커니즘 재사용)
         except FetchFailure as e:
@@ -2340,9 +2365,7 @@ class InfiniteClipboard:
             return
 
         if failed_overwrites:
-            names = ", ".join(failed_overwrites[:3])
-            if len(failed_overwrites) > 3:
-                names += f" 외 {len(failed_overwrites) - 3}개"
+            names = _format_overflow_names(failed_overwrites, self._lang)
             self._notify(
                 t("덮어쓰기 실패", self._lang),
                 t(
@@ -2528,7 +2551,7 @@ class InfiniteClipboard:
         self._send_msg(MSG_FILE_READY, metadata.to_dict())
 
         # 전송 상태 추적 시작 (송신)
-        display_name = metadata.root_name or f"{metadata.file_count}개 파일"
+        display_name = metadata.root_name or t("{n}개 파일", self._lang).format(n=metadata.file_count)
         self._track_transfer(metadata.transfer_id, display_name, metadata.total_size, "send")
 
         logger.info(
@@ -2590,7 +2613,7 @@ class InfiniteClipboard:
                 return
 
             # 전송 상태 추적 시작 (수신)
-            display_name = metadata.root_name or f"{metadata.file_count}개 파일"
+            display_name = metadata.root_name or t("{n}개 파일", self._lang).format(n=metadata.file_count)
             self._track_transfer(metadata.transfer_id, display_name, metadata.total_size, "receive")
 
             # v3.0 S2c: 전송은 source 의 fetch 응답(_serve_fetch)이 구동한다.
@@ -2889,9 +2912,7 @@ class InfiniteClipboard:
             # H8: overwrite 정책을 선택했는데 기존 파일 unlink 실패로 skip 강등된
             # 경우, 사용자는 자신의 파일이 교체됐다고 오인할 수 있어 명시적으로 알린다.
             if failed_overwrites:
-                names = ", ".join(failed_overwrites[:3])
-                if len(failed_overwrites) > 3:
-                    names += f" 외 {len(failed_overwrites) - 3}개"
+                names = _format_overflow_names(failed_overwrites, self._lang)
                 self._notify(
                     t("덮어쓰기 실패", self._lang),
                     t(
@@ -3082,7 +3103,7 @@ class InfiniteClipboard:
         }.get((direction, action))
         if not verb:
             return
-        message = f"{verb}: {filename} ({size_str})"
+        message = f"{t(verb, self._lang)}: {filename} ({size_str})"
 
         def _do_notify():
             try:
@@ -3508,11 +3529,18 @@ def _run_window_only(window_type: str) -> None:
     `sys.executable` 이므로 이 방식이 이식성 있다.
     """
     import customtkinter
+    from config import load_config
+
+    # 리뷰 발견: 이 짧게 사는 창 프로세스가 메인 프로세스와 거의 동시에
+    # load_config() 를 호출하면(둘 다 교정이 필요한 상태일 때) 각자 다른
+    # 랜덤 auth_key/peer_id 로 저장을 시도해 레이스가 난다. 자동교정 저장은
+    # 오래 사는 메인 프로세스에게만 맡긴다.
+    config = load_config(persist_corrections=False)
 
     customtkinter.set_appearance_mode("System")
     root = customtkinter.CTk()
     from ui.components import enable_mac_clipboard_shortcuts
-    enable_mac_clipboard_shortcuts(root)
+    enable_mac_clipboard_shortcuts(root, lang=get_language(config))
     root.withdraw()
 
     # 2026-07-12 mac-studio 오딧 #2(미확정 리드): macOS 위젯 초기화를 위해
@@ -3545,35 +3573,24 @@ def _run_window_only(window_type: str) -> None:
 
     win = None
     if window_type == "settings":
-        from config import load_config
         from ui.settings_window import SettingsWindow
-        # 리뷰 발견: 이 짧게 사는 창 프로세스가 메인 프로세스와 거의 동시에
-        # load_config() 를 호출하면(둘 다 교정이 필요한 상태일 때) 각자 다른
-        # 랜덤 auth_key/peer_id 로 저장을 시도해 레이스가 난다. 자동교정 저장은
-        # 오래 사는 메인 프로세스에게만 맡긴다.
-        config = load_config(persist_corrections=False)
         win = SettingsWindow(config)
     elif window_type == "history":
-        from config import _get_config_dir, load_config
+        from config import _get_config_dir
         from core.clipboard_manager import ClipboardManager
         from ui.history_window import HistoryWindow
         history_file = _get_config_dir() / "clipboard_history.json"
         history, corrupted = _load_clipboard_history_file(history_file)
         cm = ClipboardManager()
-        # 설정된 언어를 창에 전달 (자동교정 저장은 메인 프로세스 몫 — persist_corrections=False)
-        config = load_config(persist_corrections=False)
         win = HistoryWindow(history, cm, corrupted=corrupted, config=config,
                             history_file=history_file)
     elif window_type == "transfers":
-        from config import _get_config_dir, load_config
+        from config import _get_config_dir
         from ui.transfer_window import TransferWindow
         state_file = str(_get_config_dir() / "transfer_state.json")
-        config = load_config(persist_corrections=False)
         win = TransferWindow(state_file, config=config)
     elif window_type == "about":
-        from config import load_config
         from ui.about_window import AboutWindow
-        config = load_config(persist_corrections=False)
         win = AboutWindow(config=config)
 
     if win is None:

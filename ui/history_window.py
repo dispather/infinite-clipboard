@@ -10,7 +10,9 @@
 
 import json
 import os
+import re
 import sys
+from typing import Optional
 
 _parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _parent not in sys.path:
@@ -58,13 +60,47 @@ def _format_elapsed(timestamp: float, lang: str = "ko") -> str:
     return tr("{n}일 전", lang).format(n=int(diff // 86400))
 
 
-def _prepare_preview(entry: dict) -> str:
+_FILES_COUNT_KO_RE = re.compile(r"^\[파일 (\d+)개\]$")
+_FILES_COUNT_EN_RE = re.compile(r"^\[(\d+) files?\]$")
+
+
+def _extract_file_count(entry: dict) -> Optional[int]:
+    """이력 files 항목에서 파일 개수를 추출 (file_count 메타데이터 또는 기존 preview)."""
+    fc = entry.get("file_count")
+    if isinstance(fc, int) and not isinstance(fc, bool) and fc >= 0:
+        return fc
+    content = entry.get("content")
+    if isinstance(content, list):
+        return len(content)
+    preview = entry.get("preview", "")
+    if isinstance(preview, str):
+        stripped = preview.strip()
+        for pat in (_FILES_COUNT_KO_RE, _FILES_COUNT_EN_RE):
+            m = pat.match(stripped)
+            if m:
+                return int(m.group(1))
+    return None
+
+
+def _prepare_preview(entry: dict, lang: str = "ko") -> str:
     """이력 항목의 미리보기 문자열을 만든다.
 
-    - 여러 줄이면 첫 줄만 보여주되 "…" 를 덧붙여 더 있음을 암시.
+    - image/files/기타 타입은 저장 시점 언어가 남아있어도 현재 lang 으로 재생성.
+    - text 타입은 여러 줄이면 첫 줄만 보여주되 "…" 를 덧붙여 더 있음을 암시.
     - 원본 content 가 preview(잘린 값)보다 길면 "…" 를 덧붙임.
     - 이미 "..." 또는 "…" 로 끝나면 중복 추가하지 않음.
     """
+    content_type = entry.get("type", "text")
+    if content_type == "image":
+        return tr("[이미지]", lang)
+    if content_type == "files":
+        count = _extract_file_count(entry)
+        if count is not None:
+            return tr("[파일 {n}개]", lang).format(n=count)
+        return tr("[파일]", lang)
+    if content_type != "text":
+        return tr("[알 수 없음]", lang)
+
     preview = entry.get("preview", "")
     content = entry.get("content")
 
@@ -77,7 +113,7 @@ def _prepare_preview(entry: dict) -> str:
     # 2) 원본 content 가 preview 첫 줄보다 길면 잘린 것 (텍스트 타입 한정)
     # A5(2026-09-28): image/files 는 content 가 "[image]" 같은 표식이라 한국어
     # preview "[이미지]" 보다 글자 수가 많아 가짜 "…" 가 붙었다 — 타입으로 한정한다.
-    if entry.get("type", "text") == "text" and isinstance(content, str):
+    if isinstance(content, str):
         if len(content) > len(first_line) or "\n" in content:
             truncated = True
 
@@ -403,7 +439,7 @@ class HistoryWindow(customtkinter.CTkToplevel):
         # 중: 미리보기 (원본이 더 긴 경우 " …" 덧붙여 잘림을 표시)
         # 재복사 불가 타입은 spool_label 로 dim 처리 — "클릭해도 되는 항목"과
         # 시각적으로 구분(Refactoring UI: 비활성 요소는 de-emphasize).
-        preview_text = _prepare_preview(entry)
+        preview_text = _prepare_preview(entry, self._lang)
         preview_lbl = customtkinter.CTkLabel(
             frame, text=preview_text,
             font=t.FONT_BODY,
@@ -505,11 +541,13 @@ if __name__ == "__main__":
     import json
 
     customtkinter.set_appearance_mode("System")
+    from config import _get_config_dir, load_config
+    config = load_config(persist_corrections=False)
     root = customtkinter.CTk()
     # L5: 신규 CTk 루트 생성 시 CLAUDE.md 규칙 #7 — Cmd+V/우클릭 붙여넣기 활성화.
     # (개발자 단독 실행 전용 블록 — 실사용 경로는 main.py 가 이미 호출)
     from ui.components import enable_mac_clipboard_shortcuts
-    enable_mac_clipboard_shortcuts(root)
+    enable_mac_clipboard_shortcuts(root, lang=get_language(config))
     root.withdraw()
     root.after(50, root.deiconify)
     root.after(100, root.withdraw)
@@ -527,7 +565,6 @@ if __name__ == "__main__":
             pass
         sys.exit(0)
 
-    from config import _get_config_dir
     from core.clipboard_manager import ClipboardManager
 
     history = []
@@ -540,7 +577,7 @@ if __name__ == "__main__":
             pass
 
     cm = ClipboardManager()
-    win = HistoryWindow(history, cm, history_file=history_file)
+    win = HistoryWindow(history, cm, config=config, history_file=history_file)
     win.after(150, win.focus_force)
     win.protocol("WM_DELETE_WINDOW", lambda: _close_all(win))
     root.mainloop()

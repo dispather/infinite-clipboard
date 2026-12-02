@@ -6,6 +6,7 @@
 
 import json
 import os
+import re
 import sys
 import time
 
@@ -54,10 +55,10 @@ def _write(path, entries):
         json.dump(entries, f, ensure_ascii=False)
 
 
-def _make(gui_root, history_file, entries):
+def _make(gui_root, history_file, entries, language="ko"):
     from ui.history_window import HistoryWindow
     win = HistoryWindow(
-        entries, clipboard_manager=None, config=AppConfig(language="ko", auth_key="x" * 32),
+        entries, clipboard_manager=None, config=AppConfig(language=language, auth_key="x" * 32),
         history_file=history_file,
     )
     win.update()
@@ -120,5 +121,34 @@ def test_long_preview_is_ellipsized_to_label_width(gui_root, tmp_path):
         assert labels, "미리보기 라벨을 못 찾음"
         shown = labels[0].cget("text")
         assert shown.endswith("…") and len(shown) < len(long_text), shown
+    finally:
+        win.destroy()
+
+
+def test_legacy_korean_preview_regenerated_in_english(gui_root, tmp_path):
+    """A6 회귀: 저장 당시 한국어 preview 가 박힌 항목도 영어 창에선 영어로 재생성돼야 한다."""
+    import customtkinter
+    hangul = re.compile(r"[가-힣]")
+    hf = tmp_path / "clipboard_history.json"
+    now = time.time()
+    entries = [
+        {"type": "image", "content": "[image]", "preview": "[이미지]", "timestamp": now, "id": "i1"},
+        {"type": "files", "content": "[files]", "preview": "[파일 3개]", "timestamp": now, "id": "f1"},
+        {"type": "other", "content": "[other]", "preview": "[알 수 없음]", "timestamp": now, "id": "u1"},
+    ]
+    _write(hf, entries)
+    win = _make(gui_root, hf, entries, language="en")
+    try:
+        win.update()
+        texts = [
+            str(c.cget("text"))
+            for item in win._item_widgets
+            for c in item.winfo_children()
+            if isinstance(c, customtkinter.CTkLabel)
+        ]
+        assert "[Image]" in texts, texts
+        assert "[3 files]" in texts, texts
+        assert "[Unknown]" in texts, texts
+        assert not [txt for txt in texts if hangul.search(txt)], texts
     finally:
         win.destroy()
