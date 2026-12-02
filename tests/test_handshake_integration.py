@@ -680,3 +680,112 @@ def test_successful_connect_clears_last_error():
         client.stop()
         if server:
             server.stop()
+
+
+def test_half_open_duplicate_peer_id_replaced_via_active_probe(monkeypatch, caplog):
+    """절전 복귀·망 순단으로 서버에 half-open 소켓이 남았을 때 STALE_PEER_SECONDS(60초)
+    를 기다리지 않고 능동 PING 프로브 무응답 시 즉시 새 연결로 교체돼야 한다."""
+    import core.network as network_mod
+    from core.protocol import compute_handshake_hmac
+
+    caplog.set_level(logging.INFO, logger="core.network")
+    monkeypatch.setattr(network_mod, "DUPLICATE_PEER_PROBE_SECONDS", 0.25)
+
+    port = _free_port()
+    server = NetworkServer(
+        port=port, auth_key="shared-secret",
+        tailscale_trust=False, bind_address="127.0.0.1",
+    )
+    server.start()
+
+    peer_id = generate_peer_id()
+    half_open = socket.socket()
+    half_open.settimeout(3.0)
+    new_client = NetworkClient(
+        host="127.0.0.1", port=port, auth_key="shared-secret",
+        device_name="reconnected-dev", peer_id=peer_id,
+    )
+    new_client.reconnect_interval = 0.2
+
+    try:
+        # 1. 기존 연결이 핸드셰이크만 마치고 이후 PING 에 응답 못 하는 half-open 상태 모사
+        half_open.connect(("127.0.0.1", port))
+        proto = Protocol("shared-secret")
+        hdr = half_open.recv(4)
+        msg_len = struct.unpack(">I", hdr)[0]
+        chal_msg = proto.parse_message(half_open.recv(msg_len))
+        server_nonce = chal_msg["data"]["server_nonce"]
+
+        client_nonce = generate_nonce()
+        hmac_val = compute_handshake_hmac("shared-secret", server_nonce, client_nonce)
+        half_open.sendall(
+            proto.create_handshake_response(client_nonce, "ghost-dev", hmac_val, peer_id)
+        )
+        ack_hdr = half_open.recv(4)
+        ack_len = struct.unpack(">I", ack_hdr)[0]
+        half_open.recv(ack_len)
+
+        assert _wait_until(lambda: len(server.clients) == 1, timeout=2.0)
+
+        # 2. STALE_PEER_SECONDS(60초) 전인데도 동일 peer_id 로 재접속 시 즉시 교체돼야 함
+        new_client.start()
+        assert _wait_until(lambda: new_client.connected, timeout=3.0), (
+            "half-open 유령 연결 때문에 새 연결이 60초 동안 차단됨"
+        )
+        with server.clients_lock:
+            registered = list(server.clients.values())
+        assert [r["name"] for r in registered] == ["reconnected-dev"]
+        msgs = [r.getMessage() for r in caplog.records]
+        assert any("옛 연결 교체" in m for m in msgs), msgs
+        assert not any("핸드셰이크 거부" in m for m in msgs), msgs
+    finally:
+        new_client.stop()
+        try:
+            half_open.close()
+        except OSError:
+            pass
+        server.stop()
+
+
+def test_rejected_duplicate_peer_id_never_receives_handshake_ack(caplog):
+    """살아 있는 동일 peer_id 중복 접속을 거부할 때 서버가 ACK 를 먼저 보내면
+    거부된 클라이언트가 잠깐 connected=True 로 착각한다. ACK 없이 거부해야 한다."""
+    caplog.set_level(logging.WARNING, logger="core.network")
+    port = _free_port()
+    server = NetworkServer(
+        port=port, auth_key="shared-secret",
+        tailscale_trust=False, bind_address="127.0.0.1",
+    )
+    server.start()
+
+    peer_id = generate_peer_id()
+    victim = NetworkClient(
+        host="127.0.0.1", port=port, auth_key="shared-secret",
+        device_name="victim", peer_id=peer_id,
+    )
+    attacker = NetworkClient(
+        host="127.0.0.1", port=port, auth_key="shared-secret",
+        device_name="attacker", peer_id=peer_id,
+    )
+    attacker.reconnect_interval = 60
+    attacker_connected = []
+    attacker.on_connected = lambda: attacker_connected.append(True)
+
+    try:
+        victim.start()
+        assert _wait_until(lambda: victim.connected, timeout=3.0)
+        assert _wait_until(lambda: len(server.clients) == 1, timeout=2.0)
+
+        attacker.start()
+        assert _wait_until(
+            lambda: any("핸드셰이크 거부" in r.getMessage() for r in caplog.records),
+            timeout=3.0,
+        )
+        time.sleep(0.1)
+        assert attacker_connected == [], "거부된 중복 연결에 on_connected 가 호출되면 안 됨"
+        assert not attacker.connected
+        assert victim.connected
+    finally:
+        attacker.stop()
+        victim.stop()
+        server.stop()

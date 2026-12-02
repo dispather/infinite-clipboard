@@ -15,6 +15,7 @@ import hashlib
 import platform
 import subprocess
 import threading
+import time
 from typing import Any, List, Optional, Tuple
 from PIL import Image
 import logging
@@ -108,12 +109,23 @@ def _image_to_png_bytes(image: Image.Image) -> bytes:
     return buffer.getvalue()
 
 
+# 수신 클립보드 반영 후 로컬 모니터가 이를 새 복사로 오인해 재발신하지 않도록
+# 기다리는 유예 창(초) — 외부 subprocess(wl-copy/pbcopy) 완료 시점 기준으로 적용한다.
+WRITE_IGNORE_SECONDS = 0.8
+
+# OS 클립보드 시퀀스 번호가 올라갔을 때 같은 내용 재복사로 간주해 재발신할 최소 간격(초).
+# 일부 앱이 단일 Ctrl+C 로 클립보드 포맷을 2회 연속 기록하는 중복 이벤트를 거른다.
+RECOPY_COOLDOWN_SECONDS = 1.5
+
+
 class ClipboardManager:
     """크로스 플랫폼 클립보드를 관리하는 클래스 (OS 분기 팩토리)"""
 
     def __init__(self):
         self._last_content_hash: Optional[str] = None
-        # 자기 자신의 변경으로 인한 재전송 방지 (타임스탬프 기반, 0.5초 윈도우)
+        self._last_seq: Optional[int] = None
+        self._last_change_at: float = 0.0
+        # 자기 자신의 변경으로 인한 재전송 방지 (타임스탬프 기반)
         self._ignore_until: float = 0.0
 
         # OS별 클립보드 핸들러 초기화
@@ -123,6 +135,21 @@ class ClipboardManager:
             self._handler = MacClipboard()
         else:
             self._handler = LinuxClipboard()
+
+    def _read_seq(self) -> Optional[int]:
+        """OS 핸들러의 클립보드 시퀀스/변경 카운터를 안전하게 조회."""
+        getter = getattr(self._handler, "get_sequence_number", None)
+        if getter is None:
+            return None
+        try:
+            return getter()
+        except Exception:
+            return None
+
+    def invalidate_last_hash(self) -> None:
+        """직전 전송 실패 시 해시/시퀀스 기록을 비워 다음 폴링·재연결 뒤 재시도하게 한다."""
+        self._last_content_hash = None
+        self._last_seq = None
 
     def get_clipboard_content(self) -> Tuple[str, Any]:
         """
@@ -165,14 +192,18 @@ class ClipboardManager:
         Returns:
             bool: 성공 여부
         """
-        import time
-        self._ignore_until = time.monotonic() + 0.5
+        # 외부 도구(wl-copy 등, 최대 5초) 실행 중에 모니터가 반쪽 상태를 읽지 않게 선보호
+        self._ignore_until = time.monotonic() + 5.5
 
         success = self._handler.set_content(content_type, data)
 
         if success:
             self._last_content_hash = self._calculate_hash(content_type, data)
+            self._last_seq = self._read_seq()
+            # 쓰기 완료 시점 기준으로 유예 창 재설정 (도구 지연으로 에코가 새는 것 차단)
+            self._ignore_until = time.monotonic() + WRITE_IGNORE_SECONDS
         else:
+            # 실패 시 _last_content_hash 는 그대로 두어 기존 로컬 값이 역발신되지 않게 보호
             self._ignore_until = 0.0
 
         return success
@@ -184,12 +215,19 @@ class ClipboardManager:
         Returns:
             Tuple[bool, str, Any]: (변경됨, 타입, 데이터)
         """
-        import time
-        if time.monotonic() < self._ignore_until:
+        now = time.monotonic()
+        if now < self._ignore_until:
+            # 유예 구간: D-Bus/watch 버퍼만 드레인하되, 일시적 "empty" 나 지연 전 옛
+            # 캐시로 _last_content_hash 를 덮어쓰지 않는다 (덮어쓰면 만료 직후 에코 발생).
             content_type, data = self.get_clipboard_content()
-            self._last_content_hash = self._calculate_hash(content_type, data)
+            seq = self._read_seq()
+            if seq is not None:
+                self._last_seq = seq
+            if self._last_content_hash is None and content_type != "empty" and data is not None:
+                self._last_content_hash = self._calculate_hash(content_type, data)
             return (False, "", None)
 
+        seq = self._read_seq()
         content_type, data = self.get_clipboard_content()
 
         if content_type == "empty":
@@ -199,7 +237,19 @@ class ClipboardManager:
 
         if current_hash != self._last_content_hash:
             self._last_content_hash = current_hash
+            self._last_seq = seq
+            self._last_change_at = now
             return (True, content_type, data)
+
+        if seq is not None:
+            if self._last_seq is not None and seq != self._last_seq:
+                self._last_seq = seq
+                if now - self._last_change_at >= RECOPY_COOLDOWN_SECONDS:
+                    # 같은 텍스트/파일이라도 사용자가 명시적으로 다시 복사함
+                    self._last_change_at = now
+                    return (True, content_type, data)
+            elif self._last_seq is None:
+                self._last_seq = seq
 
         return (False, "", None)
 
@@ -414,6 +464,17 @@ class WindowsClipboard:
         except Exception as e:
             logger.error(f"파일 클립보드 설정 오류: {e}")
             return False
+
+    def get_sequence_number(self) -> Optional[int]:
+        """Windows 클립보드 시퀀스 번호를 반환 (OpenClipboard 불필요)."""
+        fn = getattr(self.win32clipboard, "GetClipboardSequenceNumber", None)
+        if fn is None:
+            return None
+        try:
+            seq = int(fn())
+            return seq if seq > 0 else None
+        except Exception:
+            return None
 
     def _dib_to_image(self, dib_data: bytes) -> Optional[Image.Image]:
         """DIB(Device Independent Bitmap) 데이터를 PIL Image로 변환"""
@@ -651,6 +712,14 @@ class MacClipboard:
 
         return None
 
+    def get_sequence_number(self) -> Optional[int]:
+        """macOS NSPasteboard changeCount 를 반환."""
+        try:
+            from AppKit import NSPasteboard
+            return int(NSPasteboard.generalPasteboard().changeCount())
+        except Exception:
+            return None
+
     def _set_image_to_clipboard(self, data: str) -> bool:
         """macOS 클립보드에 이미지 설정"""
         try:
@@ -733,6 +802,7 @@ class LinuxClipboard:
         self._watch_change_detected = False
         self._watch_cached_content: Tuple[str, Any] = ("empty", None)
         self._watch_thread: Optional[Any] = None
+        self._change_seq: int = 0
 
         # Klipper D-Bus 초기화 시도 (KDE Plasma Wayland)
         if self.is_wayland:
@@ -770,7 +840,12 @@ class LinuxClipboard:
 
             DBusGMainLoop(set_as_default=True)
             bus = dbus.SessionBus()
-            klipper = bus.get_object("org.kde.klipper", "/klipper")
+            try:
+                klipper = bus.get_object(
+                    "org.kde.klipper", "/klipper", follow_name_owner_changes=True
+                )
+            except TypeError:
+                klipper = bus.get_object("org.kde.klipper", "/klipper")
             self._klipper_iface = dbus.Interface(
                 klipper, "org.kde.klipper.klipper"
             )
@@ -806,7 +881,14 @@ class LinuxClipboard:
 
     def _on_klipper_changed(self):
         """Klipper 클립보드 변경 D-Bus 시그널 핸들러"""
+        self._change_seq += 1
         self._klipper_change_detected = True
+
+    def get_sequence_number(self) -> Optional[int]:
+        """이벤트 기반 백엔드(klipper-dbus/wl-paste-watch)의 변경 카운터."""
+        if self._klipper_iface or self._watch_proc:
+            return self._change_seq
+        return None
 
     def _drain_dbus_signals(self):
         """대기 중인 D-Bus 시그널을 처리한다 (non-blocking)."""
@@ -882,6 +964,7 @@ class LinuxClipboard:
                     while self._watch_proc and self._watch_proc.poll() is None:
                         line = self._watch_proc.stdout.readline()
                         if line:
+                            self._change_seq += 1
                             self._watch_change_detected = True
                 except Exception:
                     pass
@@ -1116,6 +1199,15 @@ class LinuxClipboard:
 
     # ── 쓰기 ──────────────────────────────────────────────────────────
 
+    def _sync_text_cache(self, text: str) -> None:
+        """텍스트 쓰기 직후 이벤트 기반 캐시를 새 값으로 맞춰 지연 에코를 막는다."""
+        if self._klipper_iface:
+            self._klipper_cached_content = ("text", text)
+            self._klipper_change_detected = False
+        if self._watch_proc:
+            self._watch_cached_content = ("text", text)
+            self._watch_change_detected = False
+
     def set_content(self, content_type: str, data: Any) -> bool:
         try:
             if content_type == "text":
@@ -1129,6 +1221,7 @@ class LinuxClipboard:
                 # privacy: 로그엔 길이·종류만 — 본문(앞부분 미리보기 포함)은 어느 레벨에도 쓰지 않는다
                 if _sh.which("wl-copy"):
                     if _write_via_subprocess(["wl-copy"], data.encode("utf-8")):
+                        self._sync_text_cache(data)
                         logger.info(f"텍스트 클립보드 설정 (wl-copy): {len(data)}자")
                         return True
                     logger.warning("wl-copy 실패, 다음 도구 시도")
@@ -1143,6 +1236,7 @@ class LinuxClipboard:
 
                 if cmd is not None:
                     if _write_via_subprocess(cmd, data.encode("utf-8")):
+                        self._sync_text_cache(data)
                         logger.info(f"텍스트 클립보드 설정 ({cmd[0]}): {len(data)}자")
                         return True
                     logger.warning(f"{cmd[0]} 실패, Klipper D-Bus 폴백 시도")
@@ -1150,6 +1244,7 @@ class LinuxClipboard:
                 # 최후 폴백: Klipper D-Bus (히스토리에만 들어갈 수 있음)
                 if self._klipper_iface:
                     self._klipper_iface.setClipboardContents(data)
+                    self._sync_text_cache(data)
                     logger.info("텍스트 클립보드 설정 (Klipper D-Bus 폴백)")
                     return True
 
@@ -1189,6 +1284,14 @@ class LinuxClipboard:
         except Exception as e:
             logger.error(f"파일 클립보드 설정 오류: {e}")
             return False
+
+    def get_sequence_number(self) -> Optional[int]:
+        """macOS NSPasteboard changeCount 를 반환."""
+        try:
+            from AppKit import NSPasteboard
+            return int(NSPasteboard.generalPasteboard().changeCount())
+        except Exception:
+            return None
 
     def _set_image_to_clipboard(self, data: str) -> bool:
         """클립보드에 이미지 설정"""

@@ -35,6 +35,7 @@ paste 는 raw 바이트가 아니라 다음을 요구한다 (백엔드 구현 �
 """
 
 import logging
+import ntpath
 import os
 import platform
 import threading
@@ -241,6 +242,41 @@ class LazyClipboardProvider(ABC):
         항목이 pasteboard 에 데이터로 남는다 — core/lazy_mac.py owns_clipboard).
         """
         return False
+
+    def is_likely_user_paste(self) -> bool:
+        """현재 진행 중인 provide 콜백이 백그라운드 자동 peek 이 아닌 실제 사용자 붙여넣기일 가능성이 높으면 True."""
+        return False
+
+
+# Windows 백그라운드 클립보드 감시/셸 창 클래스 (자동 peek 주범)
+_WINDOWS_BACKGROUND_PEEK_CLASSES = frozenset({
+    "CLIPBRDWNDCLASS", "Shell_TrayWnd", "Progman", "WorkerW",
+})
+
+
+def is_windows_user_paste_requester(
+    our_pid: int,
+    opener_hwnd: Optional[int],
+    opener_pid: Optional[int],
+    opener_class: str = "",
+    opener_exe: str = "",
+    fg_pid: Optional[int] = None,
+) -> bool:
+    """Windows WM_RENDERFORMAT 호출자가 백그라운드 자동 peek 이 아닌 실제 사용자 붙여넣기인지 판정.
+
+    - 우리 프로세스(모니터) 자신이면 False
+    - Win+V 클립보드 히스토리(CLIPBRDWNDCLASS) 및 셸 창 클래스면 False
+    - 백그라운드 explorer.exe(현재 포그라운드 프로세스가 아님)면 False
+    - 포그라운드 앱이거나 OpenClipboard(NULL) 로 연 앱(Chromium/Electron 등)이면 True
+    """
+    if opener_pid is not None and opener_pid == our_pid:
+        return False
+    if opener_class in _WINDOWS_BACKGROUND_PEEK_CLASSES:
+        return False
+    exe_name = ntpath.basename(opener_exe or "").lower()
+    if exe_name == "explorer.exe" and (fg_pid is None or opener_pid != fg_pid):
+        return False
+    return True
 
 
 def detect_backend() -> str:
