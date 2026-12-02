@@ -112,8 +112,9 @@ class AppConfig:
     offer_ttl_hours: int = 24
     # v3.0.3: lazy fetch grace — 받는 PC 가 offer 를 등록한 직후 이 시간(초) 안에 들어온
     # 클립보드 read 는 OS 셸(Windows explorer.exe)/DE 의 즉시 peek 으로 간주해 전송하지
-    # 않는다(진짜 paste 는 항상 수 초 뒤). 0 이면 가드 끔(즉시 전송=eager). 크로스머신은
-    # 1초 내 paste 가 사실상 불가능해 안전. 같은 PC 에서 빠른 paste 가 잦으면 낮춰서 튜닝.
+    # 않는다(진짜 paste 는 항상 수 초 뒤). 0 이면 가드 끔(즉시 전송=eager).
+    # 단, 소용량 파일/이미지(5MB 이하, main.SMALL_FILE_GRACE_BYPASS_BYTES)는 빠른
+    # Ctrl+C→Ctrl+V 1회 성공을 위해 grace 를 자동 생략하고 대용량에만 이 창을 적용한다.
     fetch_grace_seconds: float = 2.0
     # v3.0.5: 파일/이미지 수신 모드. False(기본)=명시적 '받기' 모드 — 받는 PC 가 클립보드를
     # 소유하지 않아 클립보드 매니저/파일인식 앱의 자동 read 가 paste 없이 전송을 트리거하는

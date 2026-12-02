@@ -453,6 +453,84 @@ def test_provider_fetch_grace_bypassed_on_macos(tmp_path, monkeypatch):
     assert called["fetch"] == 1, "macOS 는 등록 직후라도 즉시 fetch 해야 함"
 
 
+def test_provider_fetch_small_file_bypasses_grace(tmp_path, monkeypatch):
+    """소용량 파일/이미지(5 MiB 이하)는 grace 구간 안에서도 즉시 fetch 허용,
+    임계값 초과 대용량 및 total_size 누락은 기존 grace 게이트 유지."""
+    import platform as platform_module
+    from main import _GracePeek, SMALL_FILE_GRACE_BYPASS_BYTES, HARD_PEEK_GRACE_SECONDS
+
+    app = _make_app("server", _free_port(), tmp_path / "dl")
+    app.config.fetch_grace_seconds = 2.0
+    fetched = []
+    monkeypatch.setattr(app, "_fetch_offer", lambda o: fetched.append(o) or "ok")
+
+    def _put_offer(oid, kind, total_size, age_sec):
+        with app._offer_lock:
+            entry = {
+                "offer_id": oid,
+                "kind": kind,
+                "source_peer": "a" * 32,
+                "_registered_at": time.time() - age_sec,
+            }
+            if total_size is not ...:
+                entry["total_size"] = total_size
+            app.received_offers[oid] = entry
+
+    # 1) Linux Wayland 등 (elapsed = 0.02s): 39.9 KB, 0 B, 정확히 5 MiB 는 즉시 허용
+    monkeypatch.setattr(platform_module, "system", lambda: "Linux")
+    for idx, size in enumerate((39_900, 0, SMALL_FILE_GRACE_BYPASS_BYTES)):
+        oid = f"small-linux-{idx}"
+        _put_offer(oid, "file", size, 0.02)
+        assert app._provider_fetch(oid) == "ok"
+        assert fetched[-1] == oid
+
+    # 2) 임계값 + 1 B: grace 내엔 _GracePeek, grace 후엔 정상 fetch
+    over_oid = "over-threshold"
+    _put_offer(over_oid, "file", SMALL_FILE_GRACE_BYPASS_BYTES + 1, 0.02)
+    with pytest.raises(_GracePeek):
+        app._provider_fetch(over_oid)
+    _put_offer(over_oid, "file", SMALL_FILE_GRACE_BYPASS_BYTES + 1, 2.5)
+    assert app._provider_fetch(over_oid) == "ok"
+
+    # 3) 소용량 이미지 (512 KB): Linux 및 Windows (< HARD_PEEK_GRACE_SECONDS 포함) 모두 즉시 허용
+    for os_name in ("Linux", "Windows"):
+        monkeypatch.setattr(platform_module, "system", lambda name=os_name: name)
+        img_oid = f"small-img-{os_name}"
+        _put_offer(img_oid, "image", 512_000, 0.02)
+        assert app._provider_fetch(img_oid) == "ok"
+
+    # 4) Windows 대용량 파일 (20 MiB): HARD_PEEK_GRACE_SECONDS 미만 차단, 1.0s + user_paste 분기 유지
+    class _Provider:
+        def __init__(self, user_paste):
+            self._user_paste = user_paste
+
+        def is_likely_user_paste(self):
+            return self._user_paste
+
+    monkeypatch.setattr(platform_module, "system", lambda: "Windows")
+    win_large = "win-large"
+    app.lazy_provider = _Provider(True)
+    _put_offer(win_large, "file", 20 * 1024 * 1024, HARD_PEEK_GRACE_SECONDS / 2)
+    with pytest.raises(_GracePeek):
+        app._provider_fetch(win_large)
+
+    app.lazy_provider = _Provider(False)
+    _put_offer(win_large, "file", 20 * 1024 * 1024, 1.0)
+    with pytest.raises(_GracePeek):
+        app._provider_fetch(win_large)
+
+    app.lazy_provider = _Provider(True)
+    assert app._provider_fetch(win_large) == "ok"
+
+    # 5) total_size 누락(None 또는 키 없음): 보수적으로 기존 grace 유지
+    monkeypatch.setattr(platform_module, "system", lambda: "Linux")
+    for idx, missing in enumerate((None, ...)):
+        miss_oid = f"missing-size-{idx}"
+        _put_offer(miss_oid, "file", missing, 0.02)
+        with pytest.raises(_GracePeek):
+            app._provider_fetch(miss_oid)
+
+
 def test_offer_macos_large_file_forces_receive_mode(tmp_path, monkeypatch):
     """2026-07-12 함정 #40 (mac-studio eager-fetch-tradeoff + NotebookLM 리서치,
     design 판단 A안): macOS 는 provideDataForType: 콜백에 호출자 정보가 없어
