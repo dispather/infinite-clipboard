@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import os
+import tempfile
 from pathlib import Path
 
 logger = logging.getLogger("infinite-clipboard.window_guard")
@@ -100,13 +101,28 @@ def has_live_window(window_type: str) -> bool:
 
 
 def write_window_pid(window_type: str, pid: int) -> None:
-    """살아있는 창 프로세스의 PID 를 파일에 기록한다."""
+    """살아있는 창 프로세스의 PID 를 임시 파일 + os.replace 로 원자적 기록한다."""
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return
+    path = window_pid_file(window_type)
+    tmp = None
     try:
-        window_pid_file(window_type).write_text(str(pid), encoding="utf-8")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(
+            dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp",
+        )
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(str(pid))
+        os.replace(tmp, path)
+        tmp = None
     except OSError as e:
         logger.debug(f"[창 가드] PID 파일 기록 실패 ({window_type}): {e}")
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 def remove_window_pid(window_type: str, expected_pid: int) -> None:
