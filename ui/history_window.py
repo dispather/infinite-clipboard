@@ -31,6 +31,7 @@ from ui.components import (
 # 주의: 이 파일은 `from ui import theme as t` 로 `t` 를 theme 별칭으로 이미 쓴다.
 # i18n 번역 함수는 이름 충돌을 피하려고 `tr` 로 별칭 import 한다.
 from ui.i18n import get_language, t as tr
+from ui.ipc_helpers import append_ipc_requests
 
 
 # 타입 → (아이콘명, 한국어 라벨, 컬러키)
@@ -321,19 +322,7 @@ class HistoryWindow(customtkinter.CTkToplevel):
         """
         req_file = self._get_history_delete_request_file()
         try:
-            requests = []
-            try:
-                with open(req_file, "r", encoding="utf-8") as f:
-                    loaded = json.load(f)
-                if isinstance(loaded, list):
-                    requests = loaded
-            except (FileNotFoundError, json.JSONDecodeError):
-                pass
-            for key in keys:
-                if key not in requests:
-                    requests.append(key)
-            with open(req_file, "w", encoding="utf-8") as f:
-                json.dump(requests, f)
+            append_ipc_requests(req_file, keys)
         except OSError:
             pass
 

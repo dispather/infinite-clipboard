@@ -2209,6 +2209,8 @@ class InfiniteClipboard:
 
     def _clear_receivable(self, offer_id) -> None:
         """받음(알림·전송창 어느 쪽이든)·terminal 실패로 항목 제거 + 그 알림 회수."""
+        if not isinstance(offer_id, str) or not offer_id:
+            return
         with self._offer_lock:
             existed = self.receivable_offers.pop(offer_id, None)
             if existed:
@@ -2420,6 +2422,35 @@ class InfiniteClipboard:
         )
         logger.info(f"[받기] 완료: {saved}개 → {dest_dir}")
 
+    def _consume_ipc_request_file(self, req_file: str) -> list:
+        """IPC 요청 파일을 원자적으로 선점(claim)해 목록을 읽고 임시 파일을 정리한다."""
+        claim_path = f"{req_file}.claim.{os.getpid()}.{time.monotonic_ns()}"
+        try:
+            os.replace(req_file, claim_path)
+        except FileNotFoundError:
+            return []
+        except OSError as e:
+            logger.warning(f"IPC 요청 파일 선점 실패 ({req_file}): {e}")
+            return []
+
+        try:
+            with open(claim_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, list):
+                logger.warning(
+                    f"IPC 요청 파일 형식 오류 ({req_file}): list 기대, {type(data).__name__}"
+                )
+                return []
+            return data
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError, OSError) as e:
+            logger.warning(f"IPC 요청 파일 읽기/파싱 실패 ({req_file}): {e}")
+            return []
+        finally:
+            try:
+                os.unlink(claim_path)
+            except OSError:
+                pass
+
     @staticmethod
     def _get_receive_request_file():
         """TransferWindow 의 받기 버튼이 offer_id append 하는 파일."""
@@ -2431,22 +2462,17 @@ class InfiniteClipboard:
         req_file = self._get_receive_request_file()
         while self.running:
             try:
-                if os.path.exists(req_file):
-                    with open(req_file, "r", encoding="utf-8") as f:
-                        requests = json.load(f)
-                    if isinstance(requests, list) and requests:
-                        for oid in list(requests):
-                            # fetch 는 블로킹 → per-request 스레드
-                            threading.Thread(
-                                target=self._receive_offer, args=(oid,), daemon=True,
-                            ).start()
-                        try:
-                            os.unlink(req_file)
-                        except OSError:
-                            with open(req_file, "w", encoding="utf-8") as f:
-                                json.dump([], f)
-            except (json.JSONDecodeError, OSError) as e:
-                logger.debug(f"receive request 폴링: {e}")
+                requests = self._consume_ipc_request_file(req_file)
+                for oid in requests:
+                    if not (isinstance(oid, str) and bool(oid.strip()) and len(oid) <= 128):
+                        logger.warning(f"receive request 잘못된 offer_id 무시: {oid!r}")
+                        continue
+                    # fetch 는 블로킹 → per-request 스레드
+                    threading.Thread(
+                        target=self._receive_offer, args=(oid,), daemon=True,
+                    ).start()
+            except Exception as e:
+                logger.warning(f"receive request 폴링 오류: {e}", exc_info=True)
             time.sleep(0.5)
 
     @staticmethod
@@ -2477,14 +2503,18 @@ class InfiniteClipboard:
         req_file = self._get_history_delete_request_file()
         while self.running:
             try:
-                if os.path.exists(req_file):
-                    with open(req_file, "r", encoding="utf-8") as f:
-                        requests = json.load(f)
-                    if isinstance(requests, list) and requests:
-                        target_ids = {r for r in requests if isinstance(r, str)}
-                        target_timestamps = {
-                            r for r in requests if isinstance(r, (int, float))
-                        }
+                requests = self._consume_ipc_request_file(req_file)
+                if requests:
+                    target_ids = set()
+                    target_timestamps = set()
+                    for r in requests:
+                        if isinstance(r, str):
+                            target_ids.add(r)
+                        elif isinstance(r, (int, float)) and not isinstance(r, bool):
+                            target_timestamps.add(r)
+                        else:
+                            logger.warning(f"history delete request 잘못된 키 무시: {r!r}")
+                    if target_ids or target_timestamps:
                         with self._history_lock:
                             before = len(self.clipboard_history)
                             self.clipboard_history = [
@@ -2500,13 +2530,8 @@ class InfiniteClipboard:
                                 self._save_history_file()
                         if removed:
                             logger.info(f"[히스토리] {removed}개 항목 삭제됨")
-                        try:
-                            os.unlink(req_file)
-                        except OSError:
-                            with open(req_file, "w", encoding="utf-8") as f:
-                                json.dump([], f)
-            except (json.JSONDecodeError, OSError) as e:
-                logger.debug(f"history delete request 폴링: {e}")
+            except Exception as e:
+                logger.warning(f"history delete request 폴링 오류: {e}", exc_info=True)
             time.sleep(0.5)
 
     @staticmethod
@@ -2530,19 +2555,14 @@ class InfiniteClipboard:
         req_file = self._get_ignore_request_file()
         while self.running:
             try:
-                if os.path.exists(req_file):
-                    with open(req_file, "r", encoding="utf-8") as f:
-                        requests = json.load(f)
-                    if isinstance(requests, list) and requests:
-                        for offer_id in requests:
-                            self._clear_receivable(offer_id)
-                        try:
-                            os.unlink(req_file)
-                        except OSError:
-                            with open(req_file, "w", encoding="utf-8") as f:
-                                json.dump([], f)
-            except (json.JSONDecodeError, OSError) as e:
-                logger.debug(f"ignore request 폴링: {e}")
+                requests = self._consume_ipc_request_file(req_file)
+                for offer_id in requests:
+                    if not (isinstance(offer_id, str) and bool(offer_id.strip()) and len(offer_id) <= 128):
+                        logger.warning(f"ignore request 잘못된 offer_id 무시: {offer_id!r}")
+                        continue
+                    self._clear_receivable(offer_id)
+            except Exception as e:
+                logger.warning(f"ignore request 폴링 오류: {e}", exc_info=True)
             time.sleep(0.5)
 
     def _send_file_ready(self, file_paths):
@@ -3215,25 +3235,21 @@ class InfiniteClipboard:
         """별도 프로세스 TransferWindow 의 cancel 버튼 클릭 폴링.
 
         TransferWindow 가 cancel_requests.json 에 transfer_id 리스트로 append.
-        본 thread 가 0.5초마다 폴링해 _user_cancel_transfer 호출 후 파일 비움.
+        본 thread 가 0.5초마다 폴링해 _user_cancel_transfer 호출 후 파일 정리.
         """
+        from core.protocol import is_valid_transfer_id
+
         cancel_file = self._get_cancel_request_file()
         while self.running:
             try:
-                if os.path.exists(cancel_file):
-                    with open(cancel_file, "r", encoding="utf-8") as f:
-                        requests = json.load(f)
-                    if isinstance(requests, list) and requests:
-                        for tid in list(requests):
-                            self._user_cancel_transfer(tid)
-                        # 처리 후 파일 비움
-                        try:
-                            os.unlink(cancel_file)
-                        except OSError:
-                            with open(cancel_file, "w", encoding="utf-8") as f:
-                                json.dump([], f)
-            except (json.JSONDecodeError, OSError) as e:
-                logger.debug(f"cancel request 폴링: {e}")
+                requests = self._consume_ipc_request_file(cancel_file)
+                for tid in requests:
+                    if not (isinstance(tid, str) and is_valid_transfer_id(tid)):
+                        logger.warning(f"cancel request 잘못된 transfer_id 무시: {tid!r}")
+                        continue
+                    self._user_cancel_transfer(tid)
+            except Exception as e:
+                logger.warning(f"cancel request 폴링 오류: {e}", exc_info=True)
             time.sleep(0.5)
 
     def _user_cancel_transfer(self, transfer_id):

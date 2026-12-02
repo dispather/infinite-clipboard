@@ -34,6 +34,7 @@ from ui.components import (
 # 주의: 이 파일은 theme 를 `t` 로 alias 하므로(위) i18n 의 번역 함수는
 # `tr` 로 받아 충돌을 피한다. (get_language 는 config 없으면 OS 로케일 폴백)
 from ui.i18n import get_language, t as tr
+from ui.ipc_helpers import append_ipc_requests
 
 
 _RECEIVABLE_MORE_KO_RE = re.compile(r"^(.+) 외 (\d+)개$")
@@ -426,22 +427,10 @@ class TransferWindow(customtkinter.CTkToplevel):
         if not w or w.get("cancelling"):
             return
 
-        # cancel_requests.json 에 append
+        # cancel_requests.json 에 원자적으로 append
         cancel_file = self._get_cancel_request_file()
         try:
-            requests = []
-            try:
-                with open(cancel_file, "r", encoding="utf-8") as f:
-                    loaded = json.load(f)
-                if isinstance(loaded, list):
-                    requests = loaded
-            except (FileNotFoundError, json.JSONDecodeError):
-                pass
-
-            if transfer_id not in requests:
-                requests.append(transfer_id)
-            with open(cancel_file, "w", encoding="utf-8") as f:
-                json.dump(requests, f)
+            append_ipc_requests(cancel_file, [transfer_id])
         except OSError:
             return
 
@@ -597,18 +586,7 @@ class TransferWindow(customtkinter.CTkToplevel):
             return
         req_file = self._get_receive_request_file()
         try:
-            requests = []
-            try:
-                with open(req_file, "r", encoding="utf-8") as f:
-                    loaded = json.load(f)
-                if isinstance(loaded, list):
-                    requests = loaded
-            except (FileNotFoundError, json.JSONDecodeError):
-                pass
-            if offer_id not in requests:
-                requests.append(offer_id)
-            with open(req_file, "w", encoding="utf-8") as f:
-                json.dump(requests, f)
+            append_ipc_requests(req_file, [offer_id])
         except OSError:
             return
         # 즉시 UI 피드백 (완료되면 main 이 state 에서 제거 → 위젯 사라짐)
@@ -642,18 +620,7 @@ class TransferWindow(customtkinter.CTkToplevel):
             return
         req_file = self._get_ignore_request_file()
         try:
-            requests = []
-            try:
-                with open(req_file, "r", encoding="utf-8") as f:
-                    loaded = json.load(f)
-                if isinstance(loaded, list):
-                    requests = loaded
-            except (FileNotFoundError, json.JSONDecodeError):
-                pass
-            if offer_id not in requests:
-                requests.append(offer_id)
-            with open(req_file, "w", encoding="utf-8") as f:
-                json.dump(requests, f)
+            append_ipc_requests(req_file, [offer_id])
         except OSError:
             return
         self._remove_receivable_widget(offer_id)
