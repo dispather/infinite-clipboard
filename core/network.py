@@ -51,6 +51,10 @@ class PeerClosed(ConnectionError):
     """수신 도중 상대가 연결을 닫음(EOF) — 정상 끊김의 한 형태."""
 
 
+class MidFrameTimeoutError(ConnectionError):
+    """프레임 경계가 아닌 도중(헤더 일부 또는 페이로드 수신 중) 발생한 소켓 타임아웃."""
+
+
 def is_peer_disconnect(exc: BaseException) -> bool:
     """피어 쪽 정상 끊김(재부팅·앱 종료·네트워크 전환)이면 True.
 
@@ -247,22 +251,20 @@ def _recv_all(sock: socket.socket, length: int) -> bytes:
     while pos < length:
         try:
             chunk = sock.recv(min(length - pos, 65536))
-        except socket.timeout:
-            # [diag-largefile] 가설 A — mid-frame recv 타임아웃 desync.
-            # settimeout(30) 은 프레임 본문 도중에도 발동한다. pos>0(이미 일부
-            # 수신) 상태에서 타임아웃이 나면, 상위 _receive/_handle_client 의
-            # except socket.timeout 이 이 부분 프레임을 버리고 PING 을 끼워넣어
-            # 스트림이 desync 된다(남은 본문 → 다음 헤더 오독). 대용량일수록
-            # 프레임 수가 많아 이 스톨 기회가 누적된다.
-            # 동작은 그대로 — 진단 로그만 남기고 timeout 을 re-raise 한다.
-            # pos==0(프레임 사이 idle 대기 중 타임아웃)은 정상 keepalive 경로라
-            # 로그를 남기지 않는다.
+        except socket.timeout as e:
+            # [diag-largefile] mid-frame recv 타임아웃 desync 방지:
+            # 이미 프레임 일부를 소비한 상태(pos > 0)에서 타임아웃이 나면, 상위 루프가
+            # PING 을 보내고 계속 읽으면 남은 본문이 다음 4바이트 헤더로 오독된다.
+            # MidFrameTimeoutError 를 올려 연결을 즉시 끊고 재연결하도록 한다.
+            # pos == 0 은 헤더 대기 중 정상 keepalive 타임아웃 경로로 그대로 raise.
             if pos > 0:
                 logger.warning(
                     "[diag-largefile] mid-frame recv 타임아웃 — 부분 수신 "
-                    f"{pos:,}/{length:,} bytes 후 스톨. 이 프레임은 상위에서 "
-                    "버려지고 스트림 desync 가능(가설 A)."
+                    f"{pos:,}/{length:,} bytes 후 스톨. 스트림 desync 방지를 위해 연결 종료."
                 )
+                raise MidFrameTimeoutError(
+                    f"프레임 중간 수신 타임아웃 ({pos:,}/{length:,} bytes)"
+                ) from e
             raise
         if not chunk:
             break
@@ -702,6 +704,7 @@ class NetworkServer:
                     logger.error(f"on_client_connected 콜백 오류: {e}")
 
             # ── 메시지 수신 루프 ──
+            missed_pings = 0
             while self.running:
                 try:
                     header = _recv_all(sock, Protocol.HEADER_SIZE)
@@ -709,9 +712,18 @@ class NetworkServer:
                         break
 
                     msg_len = Protocol.read_header(header)
-                    data = _recv_all(sock, msg_len)
+                    try:
+                        data = _recv_all(sock, msg_len)
+                    except socket.timeout as e:
+                        # 4바이트 헤더를 이미 소비한 뒤 페이로드가 타임아웃되면 스트림 복구 불가 → 즉시 종료
+                        logger.warning(
+                            f"페이로드 수신 타임아웃(0/{msg_len:,} bytes) — "
+                            f"스트림 동기화 보호를 위해 연결 종료 ({client_name}): {e}"
+                        )
+                        break
                     if len(data) < msg_len:
                         break
+                    missed_pings = 0
                     info["last_rx"] = time.monotonic()
                     ev = info.get("rx_event")
                     if ev is not None:
@@ -719,6 +731,10 @@ class NetworkServer:
 
                     message = self.protocol.parse_message(data)
                     if message:
+                        if message.get("type") == MSG_PING:
+                            # 전송 계층에서 즉시 PONG 응답 (독립 서버 테스트 포함 keepalive 보장)
+                            self.send_to(sock, MSG_PONG)
+                            continue
                         # 원본 와이어 바이트 첨부 (중계 시 재직렬화 방지)
                         message["_raw"] = header + data
                         # on_message_received 콜백 호출
@@ -728,12 +744,25 @@ class NetworkServer:
                             except Exception as e:
                                 logger.error(f"on_message_received 콜백 오류: {e}")
 
+                except MidFrameTimeoutError as e:
+                    logger.warning(
+                        f"프레임 중간 수신 타임아웃 — 연결 종료 ({client_name}): {e}"
+                    )
+                    break
+
                 except socket.timeout:
+                    if missed_pings >= 2:
+                        logger.warning(
+                            f"keepalive 무응답({missed_pings}회 연속 PING 타임아웃) — "
+                            f"half-open 연결 종료 ({client_name})"
+                        )
+                        break
                     # 타임아웃(30초) 시 PING 전송하여 연결 유지 확인
                     # writer 경유 — 수신 스레드는 송신으로 절대 막히지 않는다(block=False)
                     ping = self.protocol.create_message(MSG_PING)
                     if not self._enqueue(sock, ping, block=False):
                         break
+                    missed_pings += 1
 
         except Exception as e:
             # v2.1: 의식적 종료 (stop) 중에는 socket close → recv OSError 가 자연스러움
@@ -953,6 +982,7 @@ class NetworkClient:
         self.reconnect_interval = 5  # 재연결 대기 시간 (초)
         self._conn_lock = threading.Lock()  # connected/socket 접근 보호
         self._write_lock = threading.Lock()  # sendall 직렬화
+        self._missed_pings = 0
         self._ever_connected = False  # 한 번이라도 연결 성공한 적 있는지
         # 리뷰 발견: on_disconnected 콜백은 원래 was_connected(=_ever_connected)
         # 가 True 일 때만 불렸는데, 이러면 "한 번도 연결된 적 없는" 첫 페어링
@@ -1043,6 +1073,27 @@ class NetworkClient:
             if not self.connected and self.running:
                 time.sleep(self.reconnect_interval)
 
+    def _close_socket_locked(self) -> Optional[socket.socket]:
+        """_conn_lock 보유 상태에서 connected=False 와 socket 참조 분리를 수행."""
+        self.connected = False
+        sock = self.socket
+        self.socket = None
+        return sock
+
+    @staticmethod
+    def _safe_close_sock(sock: Optional[socket.socket]) -> None:
+        """소켓을 안전하게 shutdown/close 한다(테스트 더미 소켓 포함)."""
+        if sock is None:
+            return
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
+        try:
+            sock.close()
+        except Exception:
+            pass
+
     def _connect(self):
         """
         서버에 연결하고 v2.2 R3 mutual HMAC handshake 를 수행합니다.
@@ -1055,12 +1106,22 @@ class NetworkClient:
 
         성공 시 connected=True, 실패 시 소켓 정리.
         """
+        with self._conn_lock:
+            prev_sock = self.socket
+            self.socket = None
+        self._safe_close_sock(prev_sock)
+
         try:
             logger.info(f"서버 연결 시도: {self.host}:{self.port}")
 
-            self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self.socket.settimeout(10)
-            self.socket.connect((self.host, self.port))
+            new_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            with self._conn_lock:
+                if not self.running:
+                    self._safe_close_sock(new_sock)
+                    return
+                self.socket = new_sock
+            new_sock.settimeout(10)
+            new_sock.connect((self.host, self.port))
 
             # 1. CHALLENGE 수신 (server-first)
             header = _recv_all(self.socket, Protocol.HEADER_SIZE)
@@ -1127,7 +1188,8 @@ class NetworkClient:
             with self._conn_lock:
                 self.connected = True
                 self._ever_connected = True
-                self.socket.settimeout(30)  # 수신 타임아웃 설정
+                self._missed_pings = 0
+                self.socket.settimeout(CLIENT_RECV_TIMEOUT)  # 수신 타임아웃 설정
             # 성공했으니 이전에 억눌렀던 disconnect 사유를 초기화 — 나중에
             # 다시 같은(또는 다른) hard break 가 나면 다시 1회 통지해야 하므로.
             self._last_notified_disconnect_reason = None
@@ -1153,13 +1215,8 @@ class NetworkClient:
                 logger.debug(f"종료 중 connect 정리: {e}")
             with self._conn_lock:
                 was_connected = self._ever_connected
-                self.connected = False
-                if self.socket:
-                    try:
-                        self.socket.close()
-                    except OSError:
-                        pass
-                    self.socket = None
+                old_sock = self._close_socket_locked()
+            self._safe_close_sock(old_sock)
 
             # 한 번이라도 연결된 적 있을 때 + 의식적 종료가 아닐 때만 콜백 —
             # 단, 리뷰 발견: hard break(버전 불일치)는 재시도해도 스스로 안
@@ -1188,17 +1245,32 @@ class NetworkClient:
         서버로부터 메시지를 수신합니다.
 
         헤더 수신 → _recv_all로 페이로드 수신 → parse_message → 콜백 호출.
-        타임아웃 시 PING 전송, 연결 끊김 시 상태 초기화.
+        타임아웃 시 PING 전송, 연결 끊김 시 상태 초기화 및 소켓 정리.
         """
+        with self._conn_lock:
+            sock = self.socket
+        if sock is None:
+            with self._conn_lock:
+                self.connected = False
+            return
+
         try:
-            header = _recv_all(self.socket, Protocol.HEADER_SIZE)
+            header = _recv_all(sock, Protocol.HEADER_SIZE)
             if len(header) < Protocol.HEADER_SIZE:
                 raise PeerClosed("연결 끊김")
 
             msg_len = Protocol.read_header(header)
-            data = _recv_all(self.socket, msg_len)
+            try:
+                data = _recv_all(sock, msg_len)
+            except socket.timeout as e:
+                # 헤더 소비 이후 페이로드 타임아웃 → 스트림 desync 방지를 위해 연결 종료
+                raise MidFrameTimeoutError(
+                    f"페이로드 수신 타임아웃 (0/{msg_len:,} bytes)"
+                ) from e
             if len(data) < msg_len:
                 raise PeerClosed("데이터 수신 실패")
+
+            self._missed_pings = 0
 
             message = self.protocol.parse_message(data)
             if message:
@@ -1214,27 +1286,54 @@ class NetworkClient:
                         logger.error(f"on_message_received 콜백 오류: {e}")
 
         except socket.timeout:
+            if self._missed_pings >= 2:
+                logger.warning(
+                    f"keepalive 무응답({self._missed_pings}회 연속 PING 타임아웃) — "
+                    "half-open 연결 종료"
+                )
+                with self._conn_lock:
+                    old_sock = self._close_socket_locked()
+                self._safe_close_sock(old_sock)
+                if self.running and self.on_disconnected:
+                    try:
+                        self.on_disconnected()
+                    except Exception as cb_err:
+                        logger.error(f"on_disconnected 콜백 오류: {cb_err}")
+                return
+
             # 타임아웃(30초) 시 PING 전송하여 연결 유지 확인
             try:
                 with self._conn_lock:
-                    if self.socket:
-                        ping = self.protocol.create_message(MSG_PING)
-                        with self._write_lock:
-                            self.socket.sendall(ping)
+                    active_sock = self.socket
+                if active_sock is None:
+                    raise PeerClosed("소켓 없음")
+                ping = self.protocol.create_message(MSG_PING)
+                with self._write_lock:
+                    active_sock.sendall(ping)
+                self._missed_pings += 1
             except Exception:
                 with self._conn_lock:
-                    self.connected = False
+                    old_sock = self._close_socket_locked()
+                self._safe_close_sock(old_sock)
+                if self.running and self.on_disconnected:
+                    try:
+                        self.on_disconnected()
+                    except Exception as cb_err:
+                        logger.error(f"on_disconnected 콜백 오류: {cb_err}")
 
         except Exception as e:
             # v2.1: 의식적 종료 중에는 socket close → recv OSError 가 정상
-            if self.running and is_peer_disconnect(e):
+            if isinstance(e, MidFrameTimeoutError) and self.running:
+                logger.warning(f"프레임 중간 수신 타임아웃 — 연결 종료: {e}")
+            elif self.running and is_peer_disconnect(e):
                 logger.info(f"서버 연결 끊김: {e}")
             elif self.running:
                 logger.error(f"수신 오류: {e}")
             else:
                 logger.debug(f"종료 중 수신 정리: {e}")
             with self._conn_lock:
-                self.connected = False
+                old_sock = self._close_socket_locked()
+            self._safe_close_sock(old_sock)
 
             # on_disconnected 콜백은 의식적 종료가 아닐 때만 호출 (UI 깜빡임 방지)
             if self.running and self.on_disconnected:

@@ -122,6 +122,8 @@ class ClipboardManager:
     """크로스 플랫폼 클립보드를 관리하는 클래스 (OS 분기 팩토리)"""
 
     def __init__(self):
+        self._state_lock = threading.RLock()
+        self._write_gen: int = 0
         self._last_content_hash: Optional[str] = None
         self._last_seq: Optional[int] = None
         self._last_change_at: float = 0.0
@@ -148,8 +150,9 @@ class ClipboardManager:
 
     def invalidate_last_hash(self) -> None:
         """직전 전송 실패 시 해시/시퀀스 기록을 비워 다음 폴링·재연결 뒤 재시도하게 한다."""
-        self._last_content_hash = None
-        self._last_seq = None
+        with self._state_lock:
+            self._last_content_hash = None
+            self._last_seq = None
 
     def get_clipboard_content(self) -> Tuple[str, Any]:
         """
@@ -192,19 +195,29 @@ class ClipboardManager:
         Returns:
             bool: 성공 여부
         """
-        # 외부 도구(wl-copy 등, 최대 5초) 실행 중에 모니터가 반쪽 상태를 읽지 않게 선보호
-        self._ignore_until = time.monotonic() + 5.5
+        with self._state_lock:
+            self._write_gen += 1
+            start_gen = self._write_gen
+            # 외부 도구(wl-copy 등, 최대 5초) 실행 중에 모니터가 반쪽 상태를 읽지 않게 선보호
+            self._ignore_until = time.monotonic() + 5.5
 
-        success = self._handler.set_content(content_type, data)
-
-        if success:
-            self._last_content_hash = self._calculate_hash(content_type, data)
-            self._last_seq = self._read_seq()
-            # 쓰기 완료 시점 기준으로 유예 창 재설정 (도구 지연으로 에코가 새는 것 차단)
-            self._ignore_until = time.monotonic() + WRITE_IGNORE_SECONDS
-        else:
-            # 실패 시 _last_content_hash 는 그대로 두어 기존 로컬 값이 역발신되지 않게 보호
-            self._ignore_until = 0.0
+        success = False
+        try:
+            success = self._handler.set_content(content_type, data)
+        finally:
+            seq = self._read_seq() if success else None
+            content_hash = self._calculate_hash(content_type, data) if success else None
+            with self._state_lock:
+                self._write_gen += 1
+                if success:
+                    self._last_content_hash = content_hash
+                    self._last_seq = seq
+                    # 쓰기 완료 시점 기준으로 유예 창 재설정 (도구 지연으로 에코가 새는 것 차단)
+                    self._ignore_until = time.monotonic() + WRITE_IGNORE_SECONDS
+                elif self._write_gen == start_gen + 1:
+                    # 실패 시 _last_content_hash 는 그대로 두어 기존 로컬 값이 역발신되지 않게 보호
+                    # (동시 쓰기가 시작되지 않았을 때만 유예 창 초기화)
+                    self._ignore_until = 0.0
 
         return success
 
@@ -216,18 +229,36 @@ class ClipboardManager:
             Tuple[bool, str, Any]: (변경됨, 타입, 데이터)
         """
         now = time.monotonic()
-        if now < self._ignore_until:
+        with self._state_lock:
+            gen = self._write_gen
+            ignore_until = self._ignore_until
+            last_seq = self._last_seq
+            last_hash = self._last_content_hash
+
+        if now < ignore_until:
             # 유예 구간: D-Bus/watch 버퍼만 드레인하되, 일시적 "empty" 나 지연 전 옛
             # 캐시로 _last_content_hash 를 덮어쓰지 않는다 (덮어쓰면 만료 직후 에코 발생).
             content_type, data = self.get_clipboard_content()
             seq = self._read_seq()
-            if seq is not None:
-                self._last_seq = seq
-            if self._last_content_hash is None and content_type != "empty" and data is not None:
-                self._last_content_hash = self._calculate_hash(content_type, data)
+            with self._state_lock:
+                if self._write_gen != gen:
+                    return (False, "", None)
+                if seq is not None:
+                    self._last_seq = seq
+                if self._last_content_hash is None and content_type != "empty" and data is not None:
+                    self._last_content_hash = self._calculate_hash(content_type, data)
             return (False, "", None)
 
         seq = self._read_seq()
+        if (
+            seq is not None
+            and last_seq is not None
+            and seq == last_seq
+            and last_hash is not None
+        ):
+            # OS 시퀀스 번호가 변하지 않았으면 무거운 클립보드 읽기/PNG 재인코딩 생략
+            return (False, "", None)
+
         content_type, data = self.get_clipboard_content()
 
         if content_type == "empty":
@@ -235,21 +266,26 @@ class ClipboardManager:
 
         current_hash = self._calculate_hash(content_type, data)
 
-        if current_hash != self._last_content_hash:
-            self._last_content_hash = current_hash
-            self._last_seq = seq
-            self._last_change_at = now
-            return (True, content_type, data)
+        with self._state_lock:
+            if self._write_gen != gen:
+                # OS 클립보드를 읽는 동안 set_clipboard_content 가 실행됨 → stale 읽기 폐기
+                return (False, "", None)
 
-        if seq is not None:
-            if self._last_seq is not None and seq != self._last_seq:
+            if current_hash != self._last_content_hash:
+                self._last_content_hash = current_hash
                 self._last_seq = seq
-                if now - self._last_change_at >= RECOPY_COOLDOWN_SECONDS:
-                    # 같은 텍스트/파일이라도 사용자가 명시적으로 다시 복사함
-                    self._last_change_at = now
-                    return (True, content_type, data)
-            elif self._last_seq is None:
-                self._last_seq = seq
+                self._last_change_at = now
+                return (True, content_type, data)
+
+            if seq is not None:
+                if self._last_seq is not None and seq != self._last_seq:
+                    self._last_seq = seq
+                    if now - self._last_change_at >= RECOPY_COOLDOWN_SECONDS:
+                        # 같은 텍스트/파일이라도 사용자가 명시적으로 다시 복사함
+                        self._last_change_at = now
+                        return (True, content_type, data)
+                elif self._last_seq is None:
+                    self._last_seq = seq
 
         return (False, "", None)
 
@@ -568,12 +604,14 @@ class MacClipboard:
                 """
                 result = subprocess.run(
                     ["osascript", "-e", script],
-                    capture_output=True, text=True, env=_clean_env()
+                    capture_output=True, text=True, timeout=3, env=_clean_env()
                 )
                 if result.returncode == 0 and result.stdout.strip():
                     path = result.stdout.strip()
                     if path:
                         return [path]
+            except subprocess.TimeoutExpired as e:
+                logger.warning(f"macOS 파일 목록 조회 타임아웃: {e}")
             except Exception as e:
                 logger.error(f"macOS 파일 목록 가져오기 오류: {e}")
         except Exception as e:
@@ -597,12 +635,17 @@ class MacClipboard:
 
             # 텍스트 확인 (pbpaste 사용) — 바이트로 읽고 인코딩 자동 탐지
             # RDP 세션이 CP949/CP1252/UTF-16 을 주입하는 경우 대비
-            result = subprocess.run(["pbpaste"], capture_output=True, env=_clean_env())
+            result = subprocess.run(
+                ["pbpaste"], capture_output=True, timeout=3, env=_clean_env()
+            )
             if result.returncode == 0 and result.stdout:
                 return ("text", _decode_clipboard_bytes(result.stdout))
 
             return ("empty", None)
 
+        except subprocess.TimeoutExpired as e:
+            logger.warning(f"pbpaste 타임아웃: {e}")
+            return ("empty", None)
         except Exception as e:
             logger.error(f"클립보드 읽기 오류: {e}")
             return ("empty", None)
@@ -646,6 +689,8 @@ class MacClipboard:
                     subprocess.run(["osascript", "-e", script], check=True, timeout=5, env=_clean_env())
                     logger.info("파일 클립보드 설정 (osascript, 단일 파일)")
                     return True
+            except subprocess.TimeoutExpired as e:
+                logger.warning(f"osascript 파일 설정 타임아웃: {e}")
             except Exception as e:
                 logger.error(f"osascript 파일 설정 오류: {e}")
         except Exception as e:
@@ -671,9 +716,9 @@ class MacClipboard:
 
         except ImportError:
             # PyObjC가 없으면 osascript 사용
+            temp_path = None
             try:
                 import tempfile
-                import os
 
                 with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as f:
                     temp_path = f.name
@@ -692,20 +737,25 @@ class MacClipboard:
                 """
 
                 result = subprocess.run(
-                    ["osascript", "-e", script], capture_output=True, text=True, env=_clean_env()
+                    ["osascript", "-e", script],
+                    capture_output=True, text=True, timeout=3, env=_clean_env()
                 )
 
                 if result.stdout.strip() == "success" and os.path.exists(temp_path):
                     with open(temp_path, "rb") as f:
                         raw = f.read()
-                    os.unlink(temp_path)
                     return _decode_image_once(self, raw, label="osascript 이미지 가져오기 오류")
 
-                if os.path.exists(temp_path):
-                    os.unlink(temp_path)
-
+            except subprocess.TimeoutExpired as e:
+                logger.warning(f"osascript 이미지 가져오기 타임아웃: {e}")
             except Exception as e:
                 logger.error(f"osascript 이미지 가져오기 오류: {e}")
+            finally:
+                if temp_path and os.path.exists(temp_path):
+                    try:
+                        os.unlink(temp_path)
+                    except OSError:
+                        pass
 
         except Exception as e:
             logger.error(f"이미지 가져오기 오류: {e}")
@@ -737,9 +787,9 @@ class MacClipboard:
 
         except ImportError:
             # PyObjC가 없으면 osascript 사용
+            temp_path = None
             try:
                 import tempfile
-                import os
 
                 image_bytes = base64.b64decode(data)
                 image = Image.open(io.BytesIO(image_bytes))
@@ -754,15 +804,25 @@ class MacClipboard:
                     set the clipboard to theImage
                 """
 
-                subprocess.run(["osascript", "-e", script], check=True, env=_clean_env())
-                os.unlink(temp_path)
+                subprocess.run(
+                    ["osascript", "-e", script], check=True, timeout=5, env=_clean_env()
+                )
 
                 logger.info("이미지 클립보드 설정 완료 (osascript)")
                 return True
 
+            except subprocess.TimeoutExpired as e:
+                logger.warning(f"osascript 이미지 설정 타임아웃: {e}")
+                return False
             except Exception as e:
                 logger.error(f"osascript 이미지 설정 오류: {e}")
                 return False
+            finally:
+                if temp_path and os.path.exists(temp_path):
+                    try:
+                        os.unlink(temp_path)
+                    except OSError:
+                        pass
 
         except Exception as e:
             logger.error(f"이미지 설정 오류: {e}")
@@ -886,7 +946,11 @@ class LinuxClipboard:
 
     def get_sequence_number(self) -> Optional[int]:
         """이벤트 기반 백엔드(klipper-dbus/wl-paste-watch)의 변경 카운터."""
-        if self._klipper_iface or self._watch_proc:
+        if self._klipper_iface:
+            # --no-tray 모드에서도 seq 비교 전에 D-Bus 시그널을 드레인해 _change_seq 갱신 보장
+            self._drain_dbus_signals()
+            return self._change_seq
+        if self._watch_proc:
             return self._change_seq
         return None
 
@@ -958,16 +1022,28 @@ class LinuxClipboard:
                 text=True,
             )
 
+            proc = self._watch_proc
+
             def _reader():
                 """stdout을 읽으며 변경 이벤트를 감지하는 백그라운드 스레드"""
                 try:
-                    while self._watch_proc and self._watch_proc.poll() is None:
-                        line = self._watch_proc.stdout.readline()
+                    while self._watch_proc is proc and proc.poll() is None:
+                        line = proc.stdout.readline()
                         if line:
                             self._change_seq += 1
                             self._watch_change_detected = True
+                        else:
+                            # stdout EOF — 프로세스 종료됨
+                            break
                 except Exception:
                     pass
+                finally:
+                    if self._watch_proc is proc:
+                        # 비정상 종료 시 _watch_proc 을 비워 get_content() 가 직접 폴링으로 폴백하게 한다
+                        self._watch_proc = None
+                        logger.warning(
+                            "wl-paste --watch 프로세스 종료 감지 — 직접 폴링 모드로 전환"
+                        )
 
             self._watch_thread = threading.Thread(target=_reader, daemon=True)
             self._watch_thread.start()
@@ -981,16 +1057,17 @@ class LinuxClipboard:
 
     def cleanup(self):
         """리소스 정리"""
-        if self._watch_proc:
+        proc = self._watch_proc
+        self._watch_proc = None
+        if proc:
             try:
-                self._watch_proc.terminate()
-                self._watch_proc.wait(timeout=2)
+                proc.terminate()
+                proc.wait(timeout=2)
             except Exception:
                 try:
-                    self._watch_proc.kill()
+                    proc.kill()
                 except Exception:
                     pass
-            self._watch_proc = None
 
     # ── 읽기 ──────────────────────────────────────────────────────────
 
@@ -1284,14 +1361,6 @@ class LinuxClipboard:
         except Exception as e:
             logger.error(f"파일 클립보드 설정 오류: {e}")
             return False
-
-    def get_sequence_number(self) -> Optional[int]:
-        """macOS NSPasteboard changeCount 를 반환."""
-        try:
-            from AppKit import NSPasteboard
-            return int(NSPasteboard.generalPasteboard().changeCount())
-        except Exception:
-            return None
 
     def _set_image_to_clipboard(self, data: str) -> bool:
         """클립보드에 이미지 설정"""
