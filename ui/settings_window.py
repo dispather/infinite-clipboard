@@ -20,6 +20,7 @@ import platform
 import shutil
 import subprocess
 import threading
+from typing import Optional
 import customtkinter
 
 from config import AppConfig, save_config
