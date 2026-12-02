@@ -212,3 +212,79 @@ def _no_real_update_check(monkeypatch):
     check_for_update() 를 직접 호출한다(tests/test_update_orchestration.py)."""
     from core import updater
     monkeypatch.setattr(updater, "FIRST_CHECK_DELAY_SECONDS", 10 ** 9)
+
+
+def _snapshot_pasteboard(pb):
+    """macOS NSPasteboard 의 changeCount 와 각 item 의 (uti, bytes) 목록을 캡처한다."""
+    before_count = pb.changeCount()
+    captured_items = []
+    try:
+        pb_items = pb.pasteboardItems() or []
+    except Exception:
+        pb_items = []
+    for item in pb_items:
+        pairs = []
+        try:
+            utis = item.types() or []
+        except Exception:
+            utis = []
+        for uti in utis:
+            try:
+                ns_data = item.dataForType_(uti)
+                if ns_data is not None:
+                    pairs.append((str(uti), bytes(ns_data)))
+            except Exception:
+                continue
+        if pairs:
+            captured_items.append(pairs)
+    return before_count, captured_items
+
+
+def _restore_pasteboard(pb, snapshot, item_cls, data_cls) -> bool:
+    """changeCount 가 바뀐 경우에만 스냅샷으로 NSPasteboard 를 복원한다."""
+    before_count, captured_items = snapshot
+    if pb.changeCount() == before_count:
+        return False
+    pb.clearContents()
+    rebuilt = []
+    for pairs in captured_items:
+        item = item_cls.alloc().init()
+        has_data = False
+        for uti, raw in pairs:
+            ns_data = data_cls.dataWithBytes_length_(raw, len(raw))
+            if ns_data is not None:
+                item.setData_forType_(ns_data, uti)
+                has_data = True
+        if has_data:
+            rebuilt.append(item)
+    pb.writeObjects_(rebuilt)
+    return True
+
+
+@pytest.fixture(autouse=True)
+def _restore_mac_pasteboard():
+    """macOS 테스트 실행 전후에 실제 NSPasteboard 내용을 보존·복원한다."""
+    if sys.platform != "darwin":
+        yield
+        return
+    try:
+        from AppKit import NSPasteboard, NSPasteboardItem
+        from Foundation import NSData
+    except ImportError:
+        yield
+        return
+
+    try:
+        pb = NSPasteboard.generalPasteboard()
+        if pb is None:
+            yield
+            return
+        snapshot = _snapshot_pasteboard(pb)
+    except Exception:
+        yield
+        return
+    yield
+    try:
+        _restore_pasteboard(pb, snapshot, NSPasteboardItem, NSData)
+    except Exception:
+        pass
