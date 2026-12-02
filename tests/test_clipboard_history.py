@@ -9,6 +9,7 @@
 """
 
 import json
+import os
 import threading
 
 from config import AppConfig
@@ -216,3 +217,131 @@ def test_start_restores_history_before_network(tmp_path, monkeypatch):
     except SystemExit:
         pass
     assert [e["content"] for e in app.clipboard_history] == ["old"]
+
+
+# ── lazy-receive-history-and-filename: 원격 수신 이력 기록 + 파일명 표시 ──
+
+def test_files_history_stores_file_names_and_preview(tmp_path, monkeypatch):
+    app = _make_app(history_size=50)
+    history_file = tmp_path / "clipboard_history.json"
+    monkeypatch.setattr(app, "_get_history_file", lambda: str(history_file))
+
+    app._add_to_history("files", ["/tmp/docs/report.pdf"])
+    e1 = app.clipboard_history[0]
+    assert e1["preview"] == "report.pdf"
+    assert e1["file_names"] == ["report.pdf"]
+    assert e1["file_count"] == 1
+
+    app._add_to_history("files", [r"C:\Users\alice\doc.pdf"])
+    e2 = app.clipboard_history[0]
+    assert e2["preview"] == "doc.pdf"
+    assert e2["file_names"] == ["doc.pdf"]
+
+    many = [f"/tmp/dir/f{i}.txt" for i in range(7)]
+    app._add_to_history("files", many)
+    e3 = app.clipboard_history[0]
+    assert e3["file_count"] == 7
+    assert e3["file_names"] == ["f0.txt", "f1.txt", "f2.txt", "f3.txt", "f4.txt"]
+    assert e3["preview"] == "f0.txt 외 6개"
+
+    app._lang = "en"
+    app._add_to_history("files", ["/tmp/a.txt", "/tmp/b.txt", "/tmp/c.txt"])
+    e4 = app.clipboard_history[0]
+    assert e4["preview"] == "a.txt +2 more"
+
+
+def test_provider_fetch_records_file_and_image_to_history(tmp_path, monkeypatch):
+    from core.lazy_clipboard import FetchedContent, KIND_FILE, KIND_IMAGE
+
+    app = _make_app(history_size=50)
+    app.config.fetch_grace_seconds = 0
+    history_file = tmp_path / "clipboard_history.json"
+    monkeypatch.setattr(app, "_get_history_file", lambda: str(history_file))
+
+    staged = tmp_path / "staged.txt"
+    staged.write_text("hello", encoding="utf-8")
+
+    monkeypatch.setattr(
+        app,
+        "_fetch_offer",
+        lambda oid: FetchedContent(kind=KIND_FILE, paths=[str(staged)]),
+    )
+    res_file = app._provider_fetch("offer-file-1")
+    assert res_file.paths == [str(staged)]
+
+    monkeypatch.setattr(
+        app,
+        "_fetch_offer",
+        lambda oid: FetchedContent(kind=KIND_IMAGE, data=b"png-bytes"),
+    )
+    res_img = app._provider_fetch("offer-img-1")
+    assert res_img.data == b"png-bytes"
+
+    saved = json.loads(history_file.read_text(encoding="utf-8"))
+    assert len(saved) == 2
+    assert saved[0]["type"] == "image"
+    assert saved[0]["offer_id"] == "offer-img-1"
+    assert saved[1]["type"] == "files"
+    assert saved[1]["preview"] == "staged.txt"
+    assert saved[1]["file_names"] == ["staged.txt"]
+    assert saved[1]["offer_id"] == "offer-file-1"
+
+
+def test_receive_offer_records_history_only_on_success_and_dedups_by_offer_id(tmp_path, monkeypatch):
+    from core.lazy_clipboard import FetchedContent, KIND_FILE
+    from main import FetchFailure
+
+    app = _make_app(history_size=50)
+    app.config.fetch_grace_seconds = 0
+    app.config.download_path = str(tmp_path / "downloads")
+    history_file = tmp_path / "clipboard_history.json"
+    monkeypatch.setattr(app, "_get_history_file", lambda: str(history_file))
+
+    # 1) fetch 실패 시 이력에 기록되지 않음
+    with app._offer_lock:
+        app.receivable_offers["offer-fail"] = {"offer_id": "offer-fail", "name": "fail.txt"}
+    monkeypatch.setattr(
+        app,
+        "_fetch_offer",
+        lambda oid: (_ for _ in ()).throw(FetchFailure("offline", "disconnected")),
+    )
+    app._receive_offer("offer-fail")
+    assert app.clipboard_history == []
+
+    # 2) 로컬 저장 실패(save_error) 시 이력에 기록되지 않음
+    staged = tmp_path / "memo.txt"
+    staged.write_text("memo", encoding="utf-8")
+    with app._offer_lock:
+        app.receivable_offers["offer-save-err"] = {"offer_id": "offer-save-err", "name": "memo.txt"}
+    monkeypatch.setattr(
+        app,
+        "_fetch_offer",
+        lambda oid: FetchedContent(kind=KIND_FILE, paths=[str(staged)]),
+    )
+    with monkeypatch.context() as m:
+        m.setattr(os, "makedirs", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk full")))
+        app._receive_offer("offer-save-err")
+    assert app.clipboard_history == []
+
+    # 3) 성공 시 기록 + 동일 offer_id 재수신 시 중복 대신 맨 위로 이동
+    app._provider_fetch("offer-1")
+    app._add_to_history("text", "between")
+    with app._offer_lock:
+        app.receivable_offers["offer-1"] = {"offer_id": "offer-1", "name": "memo.txt"}
+    app._receive_offer("offer-1")
+
+    assert [e["preview"] for e in app.clipboard_history] == ["memo.txt", "between"]
+    assert app.clipboard_history[0]["offer_id"] == "offer-1"
+
+    # 4) 서로 다른 offer_id 는 별도 항목 유지
+    staged2 = tmp_path / "other.txt"
+    staged2.write_text("other", encoding="utf-8")
+    monkeypatch.setattr(
+        app,
+        "_fetch_offer",
+        lambda oid: FetchedContent(kind=KIND_FILE, paths=[str(staged2)]),
+    )
+    with app._offer_lock:
+        app.receivable_offers["offer-2"] = {"offer_id": "offer-2", "name": "other.txt"}
+    app._receive_offer("offer-2")
+    assert [e["preview"] for e in app.clipboard_history] == ["other.txt", "memo.txt", "between"]
