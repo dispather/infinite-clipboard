@@ -307,6 +307,13 @@ def test_english_mode_has_no_korean_leaks(gui_root, monkeypatch):
         win._mode_seg.set("Server")
         win._on_mode_changed("Server")
         win._copy_all_btn.invoke()
+        # 잘못된 입력 시 표시되는 인라인 오류 문구도 영어 모드 누출이 없어야 한다
+        win._port_entry.delete(0, "end")
+        win._port_entry.insert(0, "abc")
+        win._on_port_changed()
+        win._ttl_entry.delete(0, "end")
+        win._ttl_entry.insert(0, "0")
+        win._on_ttl_changed()
         win.update()
 
         leaks_srv = []
@@ -314,6 +321,20 @@ def test_english_mode_has_no_korean_leaks(gui_root, monkeypatch):
         assert not leaks_srv, f"영어 모드(서버) 한글 누출: {leaks_srv}"
     finally:
         win.destroy()
+
+    # 3) macOS 전용 위젯(자동 받기 크기 제한 + 경고) 영어 모드 검사
+    monkeypatch.setattr(sw.platform, "system", lambda: "Darwin")
+    win_mac = sw.SettingsWindow(AppConfig(auth_key="x" * 32, mode="client", language="en"))
+    try:
+        win_mac._lazy_threshold_entry.delete(0, "end")
+        win_mac._lazy_threshold_entry.insert(0, "0")
+        win_mac._validate_threshold_field()
+        win_mac.update()
+        leaks_mac = []
+        _collect_leaks(win_mac, leaks_mac)
+        assert not leaks_mac, f"영어 모드(macOS) 한글 누출: {leaks_mac}"
+    finally:
+        win_mac.destroy()
 
 
 def test_auto_update_switch_saves_to_config(gui_root, monkeypatch):
@@ -357,3 +378,278 @@ def test_save_writes_settings_file_last(gui_root, monkeypatch):
     win.update()
     win._save()
     assert order == ["autostart", "save_config"]
+
+
+def _collect_all_texts(widget):
+    """위젯 트리 내 라벨·버튼·스위치·세그먼트 버튼 텍스트를 수집."""
+    import customtkinter
+    texts = []
+    if isinstance(widget, (customtkinter.CTkLabel, customtkinter.CTkButton, customtkinter.CTkSwitch)):
+        txt = str(widget.cget("text") or "")
+        if txt:
+            texts.append(txt)
+    elif isinstance(widget, customtkinter.CTkSegmentedButton):
+        for btn in getattr(widget, "_buttons_dict", {}).values():
+            txt = str(btn.cget("text") or "")
+            if txt:
+                texts.append(txt)
+    for ch in widget.winfo_children():
+        texts.extend(_collect_all_texts(ch))
+    return texts
+
+
+def _is_descendant(widget, ancestor) -> bool:
+    cur = widget
+    while cur is not None:
+        if cur is ancestor:
+            return True
+        cur = getattr(cur, "master", None)
+    return False
+
+
+@pytest.mark.parametrize("lang,expected_headers,legacy_headers", [
+    ("ko", ("연결", "받기", "일반"), ("인증", "기기", "자동 실행")),
+    ("en", ("Connection", "Receive", "General"), ("Authentication", "Device", "Autostart")),
+])
+def test_sections_restructured_to_connection_receive_general(
+    gui_root, monkeypatch, lang, expected_headers, legacy_headers
+):
+    """B4: 설정 창이 연결 / 받기 / 일반 3개 주요 섹션으로 재구성되어야 한다."""
+    import ui.settings_window as sw
+    from ui.components import SectionHeader
+    from config import AppConfig
+
+    monkeypatch.setattr(sw, "_detect_tailscale_ip", lambda: "")
+    monkeypatch.setattr(sw, "_detect_tailscale_peers", lambda: [])
+
+    win = sw.SettingsWindow(AppConfig(auth_key="x" * 32, mode="client", language=lang))
+    try:
+        win.update()
+        # SectionHeader 타이틀은 UPPERCASE + trailing space
+        def _section_title(sec):
+            for ch in sec.winfo_children():
+                for sub in ch.winfo_children():
+                    if isinstance(sub, SectionHeader):
+                        return _collect_all_texts(sub)[0].strip()
+                    if sub.winfo_children():
+                        for s2 in sub.winfo_children():
+                            if isinstance(s2, SectionHeader):
+                                return _collect_all_texts(s2)[0].strip()
+            return ""
+
+        titles = [
+            _section_title(win._sec_conn),
+            _section_title(win._sec_receive),
+            _section_title(win._sec_general),
+        ]
+        assert titles == [h.upper() for h in expected_headers]
+
+        all_texts_lower = [txt.strip().lower() for txt in _collect_all_texts(win._container)]
+        for old in legacy_headers:
+            assert old.lower() not in all_texts_lower, f"구 섹션명 잔존: {old}"
+
+        # 각 주요 위젯이 올바른 섹션에 속하는지 확인
+        assert _is_descendant(win._mode_seg, win._sec_conn)
+        assert _is_descendant(win._host_entry, win._sec_conn)
+        assert _is_descendant(win._port_entry, win._sec_conn)
+        assert _is_descendant(win._row_bind, win._sec_conn)
+        assert _is_descendant(win._auth_entry, win._sec_conn)
+
+        assert _is_descendant(win._path_entry, win._sec_receive)
+        assert _is_descendant(win._policy_seg, win._sec_receive)
+        assert _is_descendant(win._ttl_entry, win._sec_receive)
+
+        assert _is_descendant(win._name_entry, win._sec_general)
+    finally:
+        win.destroy()
+
+
+def test_client_mode_hides_server_bind_option_and_server_mode_shows_it(gui_root, monkeypatch):
+    """B4: 클라이언트 모드에서 접속 허용 범위 행·경고는 완전 숨김, 서버 모드에서 다시 표시되어야 한다."""
+    import ui.settings_window as sw
+    from config import AppConfig
+
+    monkeypatch.setattr(sw, "_detect_tailscale_ip", lambda: "100.64.0.5")
+    monkeypatch.setattr(sw, "_detect_tailscale_peers", lambda: [])
+
+    # bind_address="0.0.0.0" 이더라도 클라이언트 모드로 열면 행과 경고 모두 숨겨져야 함
+    win = sw.SettingsWindow(
+        AppConfig(auth_key="x" * 32, mode="client", bind_address="0.0.0.0", language="ko")
+    )
+    try:
+        win.update()
+        assert win._row_bind.winfo_manager() == ""
+        assert not win._row_bind.winfo_ismapped()
+        assert win._bind_warning.winfo_manager() == ""
+        assert not win._bind_warning.winfo_ismapped()
+
+        # 서버 모드로 전환 → 접속 허용 범위 행 및 평문 경고 표시
+        win._mode_seg.set("서버")
+        win._on_mode_changed("서버")
+        win.update()
+        assert win._row_bind.winfo_manager() == "pack"
+        assert win._row_bind.winfo_ismapped()
+        assert win._bind_warning.winfo_manager() == "pack"
+        assert win._bind_warning.winfo_ismapped()
+
+        # Tailscale 자동 선택 시 경고만 숨기고 행은 유지
+        win._bind_seg.set("Tailscale 자동")
+        win._update_bind_warning("Tailscale 자동")
+        win.update()
+        assert win._row_bind.winfo_manager() == "pack"
+        assert win._bind_warning.winfo_manager() == ""
+
+        # 다시 클라이언트 모드로 전환 → 행과 경고 모두 완전 숨김
+        win._bind_seg.set("모든 인터페이스")
+        win._update_bind_warning("모든 인터페이스")
+        win._mode_seg.set("클라이언트")
+        win._on_mode_changed("클라이언트")
+        win.update()
+        assert win._row_bind.winfo_manager() == ""
+        assert not win._row_bind.winfo_ismapped()
+        assert win._bind_warning.winfo_manager() == ""
+        assert not win._bind_warning.winfo_ismapped()
+    finally:
+        win.destroy()
+
+
+@pytest.mark.parametrize("lang", ["ko", "en"])
+def test_no_internal_jargon_in_settings_ui(gui_root, monkeypatch, lang):
+    """B4: 설정 창 UI 라벨에 (lazy), 노출, 임시 정리 등 내부 용어가 남지 않아야 한다."""
+    import ui.settings_window as sw
+    from config import AppConfig
+
+    monkeypatch.setattr(sw, "_detect_tailscale_ip", lambda: "")
+    monkeypatch.setattr(sw, "_detect_tailscale_peers", lambda: [])
+    monkeypatch.setattr(sw.platform, "system", lambda: "Darwin")
+
+    win = sw.SettingsWindow(AppConfig(auth_key="x" * 32, mode="server", language=lang))
+    try:
+        win.update()
+        texts = _collect_all_texts(win)
+        joined = "\n".join(texts).lower()
+        for forbidden in ("(lazy)", "lazy", "노출", "exposure", "임시 정리", "temp cleanup", "문턱", "threshold"):
+            assert forbidden not in joined, f"내부 용어 {forbidden!r} 잔존 ({lang}): {texts}"
+    finally:
+        win.destroy()
+
+
+@pytest.mark.parametrize("bad_value", ["abc", "0", "99999", "-5", ""])
+@pytest.mark.parametrize("mode", ["client", "server"])
+def test_invalid_port_shows_inline_error_and_blocks_save(gui_root, monkeypatch, bad_value, mode):
+    """B4: 잘못된 포트 입력 시 인라인 오류 문구를 표시하고 저장/on_save 호출을 차단해야 한다."""
+    import core.autostart as autostart
+    import ui.settings_window as sw
+    from config import AppConfig
+
+    monkeypatch.setattr(sw, "_detect_tailscale_ip", lambda: "")
+    monkeypatch.setattr(sw, "_detect_tailscale_peers", lambda: [])
+    monkeypatch.setattr(autostart, "set_enabled", lambda enabled: True)
+    saved = []
+    callbacks = []
+    monkeypatch.setattr(sw, "save_config", lambda cfg: saved.append(cfg.port))
+
+    win = sw.SettingsWindow(
+        AppConfig(auth_key="x" * 32, mode=mode, port=9999, language="ko"),
+        on_save_callback=lambda cfg: callbacks.append(cfg.port),
+    )
+    try:
+        win.update()
+        win._port_entry.delete(0, "end")
+        win._port_entry.insert(0, bad_value)
+        win._save()
+        win.update()
+
+        assert win.winfo_exists()
+        assert saved == []
+        assert callbacks == []
+        assert win._port_error_label.winfo_manager() == "pack"
+        assert win._port_error_label.cget("text") != ""
+
+        # 정상 값으로 수정하면 오류가 사라지고 저장되어야 한다
+        win._port_entry.delete(0, "end")
+        win._port_entry.insert(0, "8123")
+        win._on_port_changed()
+        win.update()
+        assert win._port_error_label.winfo_manager() == ""
+        assert win._port_error_label.cget("text") == ""
+
+        win._save()
+        assert saved == [8123]
+        assert callbacks == [8123]
+    finally:
+        if win.winfo_exists():
+            win.destroy()
+
+
+@pytest.mark.parametrize("bad_value", ["abc", "0", "99999", "-5", ""])
+def test_invalid_ttl_shows_inline_error_and_blocks_save(gui_root, monkeypatch, bad_value):
+    """B4: 잘못된 임시 보관 TTL 입력 시 인라인 오류 문구를 표시하고 저장을 차단해야 한다."""
+    import core.autostart as autostart
+    import ui.settings_window as sw
+    from config import AppConfig
+
+    monkeypatch.setattr(sw, "_detect_tailscale_ip", lambda: "")
+    monkeypatch.setattr(sw, "_detect_tailscale_peers", lambda: [])
+    monkeypatch.setattr(autostart, "set_enabled", lambda enabled: True)
+    saved = []
+    callbacks = []
+    monkeypatch.setattr(sw, "save_config", lambda cfg: saved.append(cfg.staging_ttl_hours))
+
+    win = sw.SettingsWindow(
+        AppConfig(auth_key="x" * 32, staging_ttl_hours=24, language="ko"),
+        on_save_callback=lambda cfg: callbacks.append(cfg.staging_ttl_hours),
+    )
+    try:
+        win.update()
+        win._ttl_entry.delete(0, "end")
+        win._ttl_entry.insert(0, bad_value)
+        win._save()
+        win.update()
+
+        assert win.winfo_exists()
+        assert saved == []
+        assert callbacks == []
+        assert win._ttl_error_label.winfo_manager() == "pack"
+        assert win._ttl_error_label.cget("text") != ""
+
+        # 정상 값으로 수정하면 오류가 사라지고 저장되어야 한다
+        win._ttl_entry.delete(0, "end")
+        win._ttl_entry.insert(0, "48")
+        win._on_ttl_changed()
+        win.update()
+        assert win._ttl_error_label.winfo_manager() == ""
+        assert win._ttl_error_label.cget("text") == ""
+
+        win._save()
+        assert saved == [48]
+        assert callbacks == [48]
+    finally:
+        if win.winfo_exists():
+            win.destroy()
+
+
+def test_cleanup_now_validates_ttl_and_blocks_invalid_input(gui_root, monkeypatch):
+    """B4: '지금 정리' 버튼도 잘못된 TTL 이면 조용히 24로 폴백하지 않고 인라인 오류를 띄워야 한다."""
+    import core.file_transfer as ft
+    import ui.settings_window as sw
+    from config import AppConfig
+
+    monkeypatch.setattr(sw, "_detect_tailscale_ip", lambda: "")
+    monkeypatch.setattr(sw, "_detect_tailscale_peers", lambda: [])
+    called = []
+    monkeypatch.setattr(ft, "cleanup_staging_dir", lambda *a, **kw: called.append(a) or (0, 0))
+
+    win = sw.SettingsWindow(AppConfig(auth_key="x" * 32, staging_ttl_hours=24, language="ko"))
+    try:
+        win.update()
+        win._ttl_entry.delete(0, "end")
+        win._ttl_entry.insert(0, "abc")
+        win._cleanup_staging_now()
+        win.update()
+
+        assert called == []
+        assert win._ttl_error_label.winfo_manager() == "pack"
+        assert win._ttl_error_label.cget("text") != ""
+    finally:
+        win.destroy()

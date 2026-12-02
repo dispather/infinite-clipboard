@@ -26,7 +26,6 @@ STRINGS: dict[str, dict[str, str]] = {
         "클라이언트": "Client",
         "호스트": "Host",
         "서버 PC 주소 (예: 100.64.0.1)": "Server PC address (e.g. 100.64.0.1)",
-        "자동": "Auto",
         "피어 선택": "Select Peer",
         "Tailscale 피어 조회 중…": "Loading Tailscale peers…",
         "같은 Tailscale 계정의 PC 선택": "Select a PC on your Tailscale network",
@@ -45,21 +44,19 @@ STRINGS: dict[str, dict[str, str]] = {
         "호스트 주소 복사": "Copy host address",
         "포트 복사": "Copy port",
         "포트": "Port",
-        "노출": "Exposure",
+        "1~65535 사이의 정수를 입력하세요": "Enter an integer between 1 and 65535",
+        "접속 허용 범위": "Access Scope",
         "Tailscale 자동": "Tailscale Auto",
         "모든 인터페이스": "All Interfaces",
         "⚠ 프로토콜은 평문 — 같은 물리 LAN 의 제3자가 스니핑 가능": (
             "⚠ Protocol is plaintext — a third party on the same physical LAN can sniff it"
         ),
-        "인증": "Authentication",
         "인증 키": "Auth Key",
         "인증 키 표시/숨기기": "Show/hide auth key",
         "인증 키 복사": "Copy auth key",
         "복사됨": "Copied",
         "Tailscale 피어 로그 표시": "Show Tailscale peer logs",
         "인증에는 영향 없음 — HMAC 은 항상 필수": "No effect on authentication — HMAC is always required",
-        "기기": "Device",
-        "이름": "Name",
         "저장 경로": "Save Path",
         "폴더 선택": "Select Folder",
         "충돌 처리": "Conflict Handling",
@@ -68,25 +65,28 @@ STRINGS: dict[str, dict[str, str]] = {
         # 4분할 버튼 폭에 맞춘 짧은 표기(2026-09-28 A7 — "Add Timestamp" 는 잘렸다)
         "시점 추가": "Timestamp",
         "번호 추가": "Number",
-        "임시 정리": "Temp Cleanup",
-        "시간 후": "hours",
+        "임시 파일 보관": "Keep Temp Files",
+        "시간": "hours",
         "지금 정리": "Clean Now",
-        "자동 붙여넣기 수신(lazy)": "Auto-receive on paste (lazy)",
+        "1~720 사이의 정수를 입력하세요": "Enter an integer between 1 and 720",
+        "붙여넣기 시 자동 받기": "Auto-receive on paste",
         "macOS 주의: 다른 기기가 복사만 해도(Mac에서 붙여넣지 않아도) "
-        "아래 문턱 미만 파일은 자동 수신됩니다 — macOS API 제약(플랫폼 한계)": (
-            "macOS caveat: files under the threshold below auto-receive when "
+        "아래 크기 미만 파일은 자동 수신됩니다 — macOS API 제약(플랫폼 한계)": (
+            "macOS caveat: files under the size limit below auto-receive when "
             "another device copies them (even without pasting on this Mac) "
             "— a macOS API limitation"
         ),
-        "자동 수신 문턱": "Auto-receive threshold",
+        "자동 받기 크기 제한": "Auto-receive Limit",
         "MB 이상은 [받기]로 전환": "MB+ switches to [Receive]",
+        "1~10240 사이의 정수를 입력하세요": "Enter an integer between 1 and 10240",
         "켜면 붙여넣기 시 자동 수신, 끄면 전송창 [받기] 버튼으로만 수신": (
             "When on, files auto-receive on paste; when off, use [Receive] "
             "in the Transfers window"
         ),
+        "일반": "General",
+        "기기 이름": "Device Name",
         "언어": "Language",
         "재시작 후 적용됩니다": "Applies after restart",
-        "자동 실행": "Autostart",
         "OS 시작 시 자동 실행": "Launch at OS startup",
         "임시 파일 정리": "Clean Up Temp Files",
         "정리할 항목이 없습니다.": "Nothing to clean up.",
