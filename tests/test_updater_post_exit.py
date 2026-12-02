@@ -74,6 +74,10 @@ def test_post_exit_command_windows_is_powershell(weird_dir):
     text = raw.decode("utf-8-sig")
     assert "/SILENT" in text and "Wait-Process -Id 42" in text
     assert "a b''c 한글" in text   # PS 단일 인용 안의 ' 는 '' 로
+    assert "$PSCommandPath" in text
+    assert "Split-Path -Parent $PSCommandPath" in text
+    assert "Get-ChildItem -LiteralPath $wd" in text
+    assert "Remove-Item -LiteralPath $wd" in text
 
 
 def test_post_exit_command_windows_interactive_has_no_silent(weird_dir):
@@ -323,3 +327,171 @@ def test_windows_helper_relaunches_regardless_of_setup_exit(weird_dir, tmp_path,
     assert _wait_for(marker, timeout=20)
     assert f"setup exit={setup_rc}" in log.read_text(encoding="utf-8", errors="replace")
     assert not setup.exists()
+
+
+@windows_only
+def test_windows_helper_cleans_empty_workdir(weird_dir, tmp_path):
+    workdir = tmp_path / "ic_update_win_clean"
+    workdir.mkdir()
+    marker = tmp_path / "relaunched.txt"
+    setup = weird_dir / "infinite-clipboard-setup-3.0.99.cmd"
+    setup.write_text("@echo off\r\nexit /b 0\r\n", encoding="ascii")
+    app = weird_dir / "app.cmd"
+    app.write_text(f'@echo off\r\necho ran> "{marker}"\r\n', encoding="ascii")
+    log = weird_dir / "update-helper.log"
+    cmd = updater.post_exit_command("Windows", "silent", 999999, setup,
+                                    executable=str(app), log_path=log, workdir=workdir)
+    subprocess.run(cmd, timeout=60, check=False)
+    assert _wait_for(marker, timeout=20)
+    assert not workdir.exists()
+
+
+# ── ic_update_* 작업 폴더 정리 + macOS 재실행 판정 회귀 ─────────
+
+
+@posix_only
+def test_linux_helper_cleans_empty_workdir(weird_dir, tmp_path):
+    fake_bin, _, marker, app, pkg = _linux_fixture(weird_dir, 0)
+    workdir = tmp_path / "ic_update_linux_clean"
+    workdir.mkdir()
+    log = weird_dir / "update-helper.log"
+    cmd = updater.post_exit_command("Linux", "silent", 999999, pkg,
+                                    executable=str(app), log_path=log, workdir=workdir)
+    env = dict(os.environ, PATH=f"{fake_bin}{os.pathsep}{os.environ['PATH']}", WATCH_PID="999999")
+    subprocess.run(cmd, env=env, timeout=30, check=True)
+    assert _wait_for(marker)
+    assert not workdir.exists()
+
+
+@posix_only
+@pytest.mark.parametrize("relaunch_ok", [True, False])
+def test_mac_helper_cleans_empty_workdir(weird_dir, tmp_path, monkeypatch, relaunch_ok):
+    monkeypatch.setattr(updater, "_RELAUNCH_WAIT_TICKS", 5 if relaunch_ok else 1)
+    fake_bin, opened, _, target, _, exe = _mac_fixture(weird_dir)
+    pidfile = weird_dir / "main.pid"
+    if relaunch_ok:
+        _write_exec(fake_bin / "open",
+                    f'printf "%s\\n" "$*" >> {shlex.quote(str(opened))}\n'
+                    f'bash -c \'exec -a "$0" sleep 20\' {shlex.quote(str(exe))} </dev/null >/dev/null 2>&1 &\n'
+                    f'echo $! > {shlex.quote(str(pidfile))}\n')
+    workdir = tmp_path / "ic_update_mac_clean"
+    workdir.mkdir()
+    log = weird_dir / "h.log"
+    cmd = updater.post_exit_command("Darwin", "silent", 999999, weird_dir / "x.dmg",
+                                    executable=str(exe), log_path=log, workdir=workdir)
+    env = dict(os.environ, PATH=f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
+    try:
+        subprocess.run(cmd, env=env, timeout=30, check=True)
+        text = log.read_text(encoding="utf-8")
+        if relaunch_ok:
+            assert "[update-helper] relaunched" in text
+        else:
+            assert "relaunch not confirmed" in text
+        assert not workdir.exists()
+    finally:
+        if pidfile.exists():
+            try:
+                os.kill(int(pidfile.read_text().strip()), 9)
+            except (ProcessLookupError, ValueError):
+                pass
+
+
+def test_cleanup_stale_workdirs_only_removes_expired_ic_update_dirs(tmp_path):
+    now = time.time()
+    old_dir = tmp_path / "ic_update_old"
+    old_dir.mkdir()
+    (old_dir / "ic-update-helper.sh").write_text("x", encoding="utf-8")
+    os.utime(old_dir, (now - 7200, now - 7200))
+
+    fresh_dir = tmp_path / "ic_update_fresh"
+    fresh_dir.mkdir()
+    os.utime(fresh_dir, (now, now))
+
+    other_dir = tmp_path / "other_dir"
+    other_dir.mkdir()
+    os.utime(other_dir, (now - 7200, now - 7200))
+
+    ic_file = tmp_path / "ic_update_file"
+    ic_file.write_text("keep", encoding="utf-8")
+    os.utime(ic_file, (now - 7200, now - 7200))
+
+    removed = updater.cleanup_stale_workdirs(tmp_path, max_age_seconds=3600)
+    assert removed == 1
+    assert not old_dir.exists()
+    assert fresh_dir.exists()
+    assert other_dir.exists()
+    assert ic_file.exists()
+
+
+@posix_only
+def test_mac_helper_ignores_shell_processes_mentioning_bundle_path(weird_dir, monkeypatch):
+    monkeypatch.setattr(updater, "_RELAUNCH_WAIT_TICKS", 3)
+    fake_bin, _, _, _, _, exe = _mac_fixture(weird_dir)
+    log = weird_dir / "h.log"
+    cmd = updater.post_exit_command("Darwin", "silent", 999999, weird_dir / "x.dmg",
+                                    executable=str(exe), log_path=log, workdir=weird_dir)
+    env = dict(os.environ, PATH=f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
+    sh_proc = subprocess.Popen(["sh", "-c", f"sleep 20 # {exe}"])
+    abs_sh_proc = subprocess.Popen(["/bin/sh", "-c", f"sleep 20 # {exe}"])
+    try:
+        subprocess.run(cmd, env=env, timeout=30, check=True)
+    finally:
+        for p in (sh_proc, abs_sh_proc):
+            p.kill()
+            p.wait()
+    text = log.read_text(encoding="utf-8")
+    assert "relaunch not confirmed" in text
+    assert "[update-helper] relaunched" not in text
+
+
+@posix_only
+def test_mac_helper_ignores_preexisting_main_process_without_new_pid(weird_dir, monkeypatch):
+    monkeypatch.setattr(updater, "_RELAUNCH_WAIT_TICKS", 3)
+    fake_bin, _, _, _, _, exe = _mac_fixture(weird_dir)
+    log = weird_dir / "h.log"
+    cmd = updater.post_exit_command("Darwin", "silent", 999999, weird_dir / "x.dmg",
+                                    executable=str(exe), log_path=log, workdir=weird_dir)
+    env = dict(os.environ, PATH=f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
+    old_main = _fake_bundle_process(exe)
+    try:
+        # Popen 직후 bash 가 exec -a 를 마치기 전에 BEFORE 를 찍는 레이스 방지
+        deadline = time.time() + 2.0
+        while time.time() < deadline:
+            r = subprocess.run(["ps", "-p", str(old_main.pid), "-o", "command="],
+                               capture_output=True, text=True)
+            if r.stdout.strip().startswith("/"):
+                break
+            time.sleep(0.02)
+        subprocess.run(cmd, env=env, timeout=30, check=True)
+    finally:
+        old_main.kill()
+        old_main.wait()
+    text = log.read_text(encoding="utf-8")
+    assert "relaunch not confirmed" in text
+    assert "[update-helper] relaunched" not in text
+
+
+@posix_only
+def test_mac_helper_confirms_relaunch_under_lang_c(weird_dir):
+    fake_bin, opened, _, _, _, exe = _mac_fixture(weird_dir)
+    pidfile = weird_dir / "main.pid"
+    _write_exec(fake_bin / "open",
+                f'printf "%s\\n" "$*" >> {shlex.quote(str(opened))}\n'
+                f'bash -c \'exec -a "$0" sleep 20\' {shlex.quote(str(exe))} </dev/null >/dev/null 2>&1 &\n'
+                f'echo $! > {shlex.quote(str(pidfile))}\n')
+    log = weird_dir / "h.log"
+    cmd = updater.post_exit_command("Darwin", "silent", 999999, weird_dir / "x.dmg",
+                                    executable=str(exe), log_path=log, workdir=weird_dir)
+    env = dict(os.environ, PATH=f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+               LANG="C", LC_ALL="C")
+    try:
+        subprocess.run(cmd, env=env, timeout=30, check=True)
+        text = log.read_text(encoding="utf-8")
+        assert "[update-helper] relaunched" in text
+        assert "relaunch not confirmed" not in text
+    finally:
+        if pidfile.exists():
+            try:
+                os.kill(int(pidfile.read_text().strip()), 9)
+            except (ProcessLookupError, ValueError):
+                pass
