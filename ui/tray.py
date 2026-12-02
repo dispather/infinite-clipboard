@@ -78,7 +78,11 @@ def _fallback_icon(color_hex: str) -> Image.Image:
 
 
 # 2026-09-28 UX 검토 B2/B5: 활동 배지 색 — 연결 색(아이콘 본체)과 겹치지 않는 색
-_BADGE_COLORS = {"busy": t.signal_busy, "new": t.signal_new}
+_BADGE_COLORS = {
+    "busy": t.signal_busy,
+    "pending": t.signal_wait,
+    "new": t.signal_new,
+}
 
 
 def _with_badge(base: Image.Image, badge: str) -> Image.Image:
@@ -105,7 +109,7 @@ def create_icon_image(color: str = "green", badge: str | None = None) -> Image.I
     Args:
         color: "green" / "amber"(또는 "yellow") / "red" / "gray" 중 하나.
                 미지정·오타 시 "gray"로 폴백.
-        badge: None / "busy"(전송 중) / "new"(방금 받음) — 연결 색 위에 겹치는 활동 표시.
+        badge: None / "busy"(전송 중) / "pending"(받을 파일 대기) / "new"(방금 받음) — 연결 색 위에 겹치는 활동 표시.
     """
     if badge:
         key = f"{color}+{badge}"
@@ -156,6 +160,8 @@ class TrayApp:
         self._closing = False   # take_window_procs 뒤 — 새 창을 띄우지 않는다
         # B1: 메뉴 맨 위 상태 줄(마지막으로 반영한 값) — 바뀔 때만 update_menu
         self._status_lines: list = []
+        # 받을 파일 대기 메뉴 항목 `(offer_id, label)` 캐시 — 바뀔 때만 update_menu
+        self._receivable_items: list[tuple[str, str]] = []
         # 2026-09-29 자동 업데이트: «업데이트 설치» 항목 라벨(None=항목 없음)·진행 중 여부
         self._update_label: str | None = None
         self._update_busy = False
@@ -210,6 +216,13 @@ class TrayApp:
         for line in self._status_lines:
             yield pystray.MenuItem(line, None, enabled=False)
         if self._status_lines:
+            yield pystray.Menu.SEPARATOR
+        if self._receivable_items:
+            for offer_id, label in self._receivable_items:
+                if offer_id:
+                    yield pystray.MenuItem(label, self._make_receive_handler(offer_id))
+                else:
+                    yield pystray.MenuItem(label, self._show_transfers)
             yield pystray.Menu.SEPARATOR
         yield pystray.MenuItem(tr("클립보드 다시 보내기", lang), self._resend_clipboard)
         yield pystray.MenuItem(tr("클립보드 이력", lang), self._show_history)
@@ -267,6 +280,7 @@ class TrayApp:
         lang = self._lang()
         color, badge = tray_status.icon_state(snap)
         lines = tray_status.status_lines(snap, lang)
+        receivable_items = tray_status.receivable_menu_items(snap, lang)
         # pystray/_win32.py(_show/_update_title) 는 NOTIFYICONDATAW.szTip = self.title 만
         # 전달하며 name 을 중복 조합하지 않는다. Windows 11 UIA 버튼 이름의
         # "Infinite Clipboard Infinite Clipboard — ..." 는 Explorer 가 <AppName> + <szTip> 을
@@ -286,10 +300,13 @@ class TrayApp:
             icon.icon = image
             if icon.title != title:
                 icon.title = title
-            # 상태 줄·업데이트 항목이 바뀔 때만 메뉴 재생성(열린 메뉴가 닫히는 빈도를 늘리지 않게)
-            if (lines != self._status_lines or update_label != self._update_label
+            # 상태 줄·받을 파일·업데이트 항목이 바뀔 때만 메뉴 재생성(열린 메뉴가 닫히는 빈도를 늘리지 않게)
+            if (lines != self._status_lines
+                    or receivable_items != self._receivable_items
+                    or update_label != self._update_label
                     or update_busy != self._update_busy):
                 self._status_lines = lines
+                self._receivable_items = receivable_items
                 self._update_label = update_label
                 self._update_busy = update_busy
                 icon.update_menu()
@@ -307,8 +324,8 @@ class TrayApp:
             self._badge_timer.daemon = True
             self._badge_timer.start()
 
-    def notify(self, title: str, message: str) -> None:
-        """OS 토스트 알림.
+    def notify(self, title: str, message: str) -> bool:
+        """OS 토스트 알림. 성공하면 True, 실패·미지원이면 False.
 
         Linux: explicit-signature Gio D-Bus first (core/notify_linux.send_plain_notification),
         plyer only when that fails — plyer's dbus-python path intermittently cannot guess
@@ -319,7 +336,7 @@ class TrayApp:
             try:
                 from core.notify_linux import send_plain_notification
                 if send_plain_notification(title, message):
-                    return
+                    return True
             except Exception as e:
                 logger.debug(f"D-Bus 일반 알림 경로 예외 — plyer 로 폴백: {e}")
         try:
@@ -330,8 +347,10 @@ class TrayApp:
                 app_name="Infinite Clipboard",
                 timeout=5,
             )
+            return True
         except Exception as e:
             logger.warning(f"알림 전송 실패: {e}")
+            return False
 
     # ── 메뉴 콜백 — 별도 프로세스로 UI 창 실행 ────────────────────────
 
@@ -409,6 +428,14 @@ class TrayApp:
             procs = [p for p in self._window_procs.values() if p is not _SPAWNING]
             self._window_procs.clear()
         return procs
+
+    def _make_receive_handler(self, offer_id: str):
+        """트레이 메뉴 «받을 파일» 항목 클릭 콜백 — 메뉴 스레드를 막지 않게 스레드로 수신."""
+        def _on_click(icon: pystray.Icon, item: pystray.MenuItem) -> None:
+            threading.Thread(
+                target=self.app.receive_offer, args=(offer_id,), daemon=True,
+            ).start()
+        return _on_click
 
     def _resend_clipboard(self, icon: pystray.Icon, item: pystray.MenuItem) -> None:
         """현재 로컬 클립보드 내용을 즉시 재전송 (메뉴 스레드 비블로킹)."""

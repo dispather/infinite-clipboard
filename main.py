@@ -373,6 +373,9 @@ class InfiniteClipboard:
         # 그 발신자의 받을 항목이 남아 있는 동안 새 offer(대체)는 일반 알림을 또 띄우지
         # 않는다 — 추적·닫기 불가 알림이 offer 마다 쌓이던 것(linux-notify-pileup ④).
         self._fallback_notified_peers: set = set()
+        # OS 일반 알림까지 불가한 환경인지 기록 — 불가 시 다음 offer 부터 로그 스팸 없이
+        # 전송 창을 바로 띄운다.
+        self._fallback_notify_unavailable = False
         # [receiver 측] 알림의 "받기"와 전송창의 "받기"가 서로 다른 트리거(같은
         # offer 를 동시에 겨냥 가능)라 in-flight 중복 수신을 막는 가드.
         self._receiving_offer_ids: set = set()
@@ -1757,6 +1760,7 @@ class InfiniteClipboard:
                 for oid in stale_receivable:
                     self._withdraw_receivable_notification(oid)
                 self._fallback_notified_peers.discard(source_peer)
+                self._notify_state_changed()
         else:
             # 기본 경로 — 명시적 '받기' (알림 + 전송창 받기 행). 자동 전송 없음.
             self._add_receivable(offer)
@@ -2099,6 +2103,7 @@ class InfiniteClipboard:
         with self._offer_lock:
             self.receivable_offers[offer["offer_id"]] = self._receivable_entry(offer, name)
         self._save_transfer_state(force=True)
+        self._notify_state_changed()
 
         offer_id = offer["offer_id"]
         source_peer = offer["source_peer"]
@@ -2125,18 +2130,28 @@ class InfiniteClipboard:
         if shown:
             self._fallback_notified_peers.discard(source_peer)
             return
-        # 폴백 — 액션 버튼 없는 일반 알림, 전송 창에서 수동으로 받아야 함을 안내.
-        # 같은 발신자 연속은 1건만: 받을 항목이 남은 동안 재알림하지 않는다(전송창이 최신 목록).
+        # 폴백 — OS 알림 자체가 불가한 환경이면 전송 창을 자동으로 띄워 신호 전달.
+        if self._fallback_notify_unavailable:
+            self._launch_transfer_window()
+            return
+        # 액션 버튼 없는 일반 알림 — 같은 발신자 연속은 1건만(전송창이 최신 목록).
         with self._offer_lock:
             already = source_peer in self._fallback_notified_peers
-            self._fallback_notified_peers.add(source_peer)
         if already:
             logger.debug(f"[offer] 일반 받기 알림 생략 — 같은 발신자 미수신 항목 있음: peer={source_peer[:8]}…")
             return
-        self._notify(
+        notified = self._notify(
             title,
             t("{name} — 전송 창에서 [받기]", self._lang).format(name=name),
         )
+        if notified is False:
+            # 알림이 실제로 실패했으므로 이 발신자를 '이미 알림' 집합에 넣지 않고
+            # 이후 오퍼도 전송 창 자동 표시로 보완한다.
+            self._fallback_notify_unavailable = True
+            self._launch_transfer_window()
+            return
+        with self._offer_lock:
+            self._fallback_notified_peers.add(source_peer)
 
     def _withdraw_receivable_notification(self, offer_id) -> None:
         """그 offer 의 «받기» 알림 회수 — 백엔드 미초기화/미구현이면 no-op (크래시 금지)."""
@@ -2188,6 +2203,7 @@ class InfiniteClipboard:
                 restored += 1
         # 복원 «뒤» — 먼저 쓰면 복원 원천을 덮는다. 창의 받기 개수 = 받을 수 있는 개수(N5)
         self._save_transfer_state(force=True)
+        self._notify_state_changed()
         if restored or dropped:
             logger.info(f"[받기] 재시작 전 목록 복원: {restored}개 (버림 {dropped}개 — 만료·형식 오류)")
 
@@ -2202,6 +2218,7 @@ class InfiniteClipboard:
         self._withdraw_receivable_notification(offer_id)
         if existed:
             self._save_transfer_state(force=True)
+            self._notify_state_changed()
 
     def _mark_receivable_failed(self, offer_id, reason) -> None:
         """받기 실패(재시도 가능) — receivable 목록에서 지우지 않고 사유만 기록.
@@ -2221,6 +2238,7 @@ class InfiniteClipboard:
                 "reason": reason, "message": message, "failed_at": time.time(),
             }
         self._save_transfer_state(force=True)
+        self._notify_state_changed()
 
     def _handle_receive_failure(self, offer_id, name, reason) -> None:
         """[받기] 실패 분기 — terminal 은 목록 제거, retryable 은 재시도 가능하게 보존."""
@@ -2257,7 +2275,7 @@ class InfiniteClipboard:
         if updated:
             self._save_transfer_state(force=True)
 
-    def _notify(self, title, message) -> None:
+    def _notify(self, title, message) -> bool:
         """일반 OS 알림 (크기 무관). tray 우선, 없으면 plyer (비동기).
 
         M12: 두 경로 모두 실패하면 사용자는 "받기 실패"/"덮어쓰기 실패"/
@@ -2265,14 +2283,17 @@ class InfiniteClipboard:
         무로그, plyer 최종 실패도 DEBUG(기본 콘솔엔 안 보임)에 묻혀 이
         상황 자체를 아무도 눈치챌 수 없었다. tray 실패는 최소 DEBUG 로,
         양쪽 다 실패하면 WARNING(기본 콘솔에 보임)으로 올린다.
+        tray.notify 가 False 를 반환하면 OS 알림이 불가함을 뜻하므로 False 반환.
         """
         tray = self.tray
         if tray is not None:
-            try:
-                tray.notify(title, message)
-                return
-            except Exception as e:
-                logger.debug(f"tray 알림 실패, plyer 로 폴백: {e}")
+            notify_fn = getattr(tray, "notify", None)
+            if notify_fn is not None:
+                try:
+                    res = notify_fn(title, message)
+                    return False if res is False else True
+                except Exception as e:
+                    logger.debug(f"tray 알림 실패, plyer 로 폴백: {e}")
 
         def _do():
             try:
@@ -2282,12 +2303,18 @@ class InfiniteClipboard:
                     app_name="Infinite Clipboard",
                 )
             except Exception as e:
+                self._fallback_notify_unavailable = True
                 logger.warning(
                     f"알림 전송 완전 실패(tray+plyer 둘 다) — 사용자가 '{title}' "
                     f"알림을 못 봤을 수 있음: {e}"
                 )
 
         threading.Thread(target=_do, daemon=True).start()
+        return True
+
+    def receive_offer(self, offer_id: str) -> None:
+        """트레이 메뉴 등 외부 UI 트리거용 공개 수신 진입점."""
+        self._receive_offer(offer_id)
 
     def _receive_offer(self, offer_id) -> None:
         """[받기 버튼] offer 를 fetch 해 download_path 에 저장 (provider 무관 수동 수신).
@@ -3254,6 +3281,21 @@ class InfiniteClipboard:
                 {"filename": i.get("filename", ""), "direction": i.get("direction", "")}
                 for i in self._transfer_progress.values()
             ]
+        with self._offer_lock:
+            receivables = sorted(
+                (
+                    {
+                        "offer_id": o.get("offer_id", ""),
+                        "name": o.get("name", o.get("filename", "")),
+                        "total_size": int(o.get("total_size", 0)),
+                        "kind": o.get("kind", "file"),
+                        "created_at": float(o.get("created_at", 0.0)),
+                    }
+                    for o in self.receivable_offers.values()
+                ),
+                key=lambda item: item["created_at"],
+                reverse=True,
+            )
         client = self.client
         return {
             "mode": self.config.mode,
@@ -3265,6 +3307,7 @@ class InfiniteClipboard:
             "startup_error": bool(self._startup_error),
             "client_error": getattr(client, "last_error", "") if client else "",
             "active": active,
+            "receivables": receivables,
             "last_received": dict(self.last_received) if self.last_received else None,
             "update": {
                 "version": self.update_available.version if self.update_available else None,

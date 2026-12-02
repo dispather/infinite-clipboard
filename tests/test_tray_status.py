@@ -80,6 +80,54 @@ def test_last_received_line_persists_after_badge_expires():
     assert any(line.startswith("최근 받음: notes.md") for line in lines), lines
 
 
+# ── pending-receive-tray-signal: 대기 배지 우선순위 + 메뉴 항목 ────────
+
+
+def test_pending_badge_priority_busy_over_pending_over_new():
+    now = time.time()
+    rec = [{"offer_id": "o1", "name": "a.zip", "total_size": 2048, "kind": "file", "created_at": now}]
+    # pending 은 new 보다 우선
+    snap = _client(connected=True, receivables=rec, last_received={"name": "n.md", "size": 3, "at": now - 1})
+    assert ts.icon_state(snap, now=now) == ("green", "pending")
+    # busy(전송 중) 는 pending 보다 우선
+    snap_busy = dict(snap, active=[{"filename": "a.zip", "direction": "receive"}])
+    assert ts.icon_state(snap_busy, now=now) == ("green", "busy")
+    # receivables 비면 new 복귀
+    snap_new = dict(snap, receivables=[])
+    assert ts.icon_state(snap_new, now=now) == ("green", "new")
+    # 둘 다 없으면 None
+    assert ts.icon_state(_client(connected=True, receivables=[]), now=now) == ("green", None)
+
+
+def test_receivable_menu_items_ko_and_en():
+    assert ts.receivable_menu_items({}, "ko") == []
+    snap = {
+        "receivables": [
+            {"offer_id": "o1", "name": "report.pdf", "total_size": 2048},
+            {"offer_id": "o2", "name": "x" * 60, "total_size": 512},
+        ]
+    }
+    ko_items = ts.receivable_menu_items(snap, "ko")
+    assert ko_items[0] == ("o1", "받을 파일: report.pdf (2.0 KB) — 받기")
+    assert ko_items[1][0] == "o2"
+    assert "…" in ko_items[1][1] and "(512.0 B)" in ko_items[1][1]
+
+    en_items = ts.receivable_menu_items(snap, "en")
+    assert en_items[0] == ("o1", "Receive: report.pdf (2.0 KB)")
+    assert en_items[1][0] == "o2" and en_items[1][1].startswith("Receive: ")
+
+
+def test_receivable_menu_items_overflow_adds_open_transfers_entry():
+    recs = [{"offer_id": f"o{i}", "name": f"f{i}.bin", "total_size": 100} for i in range(7)]
+    ko_items = ts.receivable_menu_items({"receivables": recs}, "ko", max_items=5)
+    assert len(ko_items) == 6
+    assert [oid for oid, _ in ko_items[:5]] == [f"o{i}" for i in range(5)]
+    assert ko_items[5] == ("", "받을 파일 외 2건 — 전송 창 열기")
+
+    en_items = ts.receivable_menu_items({"receivables": recs}, "en", max_items=5)
+    assert en_items[5] == ("", "2 more receivable(s) — Open Transfers")
+
+
 # ── B1: 상태 줄 ──────────────────────────────────────────────────────
 
 def test_server_lists_connected_peer_names():
@@ -133,10 +181,18 @@ def test_tooltip_uses_first_line_without_glyph():
     _client(client_error="timed out"),
     _client(client_error="weird"),
     _client(),
+    _client(connected=True, receivables=[
+        {"offer_id": f"o{i}", "name": "파일" if i == 0 else f"f{i}.bin", "total_size": 1024}
+        for i in range(7)
+    ]),
 ])
 def test_english_has_no_korean(snap):
     """새 상태 문구가 번역에서 빠지면 영어 UI 에 한국어가 섞인다(A6 과 같은 결함 부류)."""
-    lines = ts.status_lines(snap, "en") + [ts.tooltip_text(snap, "en")]
+    lines = (
+        ts.status_lines(snap, "en")
+        + [ts.tooltip_text(snap, "en")]
+        + [label for _oid, label in ts.receivable_menu_items(snap, "en")]
+    )
     leaked = [l for l in lines if HANGUL.search(l)]
     assert not leaked, leaked
 
