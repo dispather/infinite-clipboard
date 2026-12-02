@@ -19,6 +19,7 @@ if _parent not in sys.path:
     sys.path.insert(0, _parent)
 
 import json
+import re
 import threading
 import time
 import customtkinter
@@ -33,6 +34,35 @@ from ui.components import (
 # 주의: 이 파일은 theme 를 `t` 로 alias 하므로(위) i18n 의 번역 함수는
 # `tr` 로 받아 충돌을 피한다. (get_language 는 config 없으면 OS 로케일 폴백)
 from ui.i18n import get_language, t as tr
+
+
+_RECEIVABLE_MORE_KO_RE = re.compile(r"^(.+) 외 (\d+)개$")
+_FILES_COUNT_TITLE_KO_RE = re.compile(r"^(\d+)개 파일$")
+
+
+def _format_receivable_name(entry: dict, lang: str) -> str:
+    """receivable 항목 표시 이름을 현재 lang 으로 정리 (기존 한국어 상태 파일 호환)."""
+    items = entry.get("items") or []
+    if items:
+        first = items[0].get("name") or tr("파일", lang)
+        if len(items) == 1:
+            return first
+        return f"{first} {tr('외 {n}개', lang).format(n=len(items) - 1)}"
+    raw_name = entry.get("name")
+    if not raw_name or raw_name == "파일":
+        return tr("파일", lang)
+    m = _RECEIVABLE_MORE_KO_RE.match(raw_name)
+    if m:
+        return f"{m.group(1)} {tr('외 {n}개', lang).format(n=int(m.group(2)))}"
+    return raw_name
+
+
+def _format_transfer_filename(filename: str, lang: str) -> str:
+    """전송 목록의 'N개 파일' 폴백 이름을 현재 lang 으로 정리."""
+    m = _FILES_COUNT_TITLE_KO_RE.match(filename)
+    if m:
+        return tr("{n}개 파일", lang).format(n=int(m.group(1)))
+    return filename
 
 
 def _format_time(timestamp: float) -> str:
@@ -292,7 +322,7 @@ class TransferWindow(customtkinter.CTkToplevel):
         except Exception:
             pass
 
-        filename = info.get("filename", "")
+        filename = _format_transfer_filename(info.get("filename", ""), self._lang)
         total_size = info.get("total_size", 0)
         direction = info.get("direction", "")
         arrow_icon = "arrow-up" if direction == "send" else "arrow-down"
@@ -443,7 +473,7 @@ class TransferWindow(customtkinter.CTkToplevel):
 
     def _add_receivable_widget(self, entry: dict) -> None:
         oid = entry.get("offer_id", "")
-        name = entry.get("name", tr("파일", self._lang))
+        name = _format_receivable_name(entry, self._lang)
         total_size = entry.get("total_size", 0)
 
         frame = customtkinter.CTkFrame(
@@ -532,7 +562,8 @@ class TransferWindow(customtkinter.CTkToplevel):
         label = w.get("reason_label")
         if label is not None:
             try:
-                label.configure(text=failure.get("message", tr("실패 — 재시도 가능", self._lang)))
+                raw_msg = failure.get("message") or "실패 — 재시도 가능"
+                label.configure(text=tr(raw_msg, self._lang))
                 if not label.winfo_ismapped():
                     label.pack(fill="x", padx=t.SP[3], pady=(0, t.SP[2]))
             except Exception:
@@ -667,7 +698,7 @@ class TransferWindow(customtkinter.CTkToplevel):
         except Exception:
             pass
 
-        filename = entry.get("filename", "")
+        filename = _format_transfer_filename(entry.get("filename", ""), self._lang)
         total_size = entry.get("total_size", 0)
         direction = entry.get("direction", "")
         completed_at = entry.get("completed_at", time.time())
@@ -725,11 +756,13 @@ class TransferWindow(customtkinter.CTkToplevel):
 
 if __name__ == "__main__":
     customtkinter.set_appearance_mode("System")
+    from config import _get_config_dir, load_config
+    config = load_config(persist_corrections=False)
     root = customtkinter.CTk()
     # L5: 신규 CTk 루트 생성 시 CLAUDE.md 규칙 #7 — Cmd+V/우클릭 붙여넣기 활성화.
     # (개발자 단독 실행 전용 블록 — 실사용 경로는 main.py 가 이미 호출)
     from ui.components import enable_mac_clipboard_shortcuts
-    enable_mac_clipboard_shortcuts(root)
+    enable_mac_clipboard_shortcuts(root, lang=get_language(config))
     root.withdraw()
 
     # 2026-07-12 mac-studio 오딧 #2: main.py _run_window_only 와 동일 하드닝
@@ -753,9 +786,8 @@ if __name__ == "__main__":
             pass
         sys.exit(0)
 
-    from config import _get_config_dir
     state_file = str(_get_config_dir() / "transfer_state.json")
-    win = TransferWindow(state_file)
+    win = TransferWindow(state_file, config=config)
     win.after(150, win.focus_force)
     win.protocol("WM_DELETE_WINDOW", lambda: _close_all(win))
     root.mainloop()

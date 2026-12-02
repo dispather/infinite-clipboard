@@ -19,6 +19,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "취소": "Cancel",
         "저장 경로 선택": "Select Save Folder",
         "Tailscale 확인 중…": "Checking Tailscale…",
+        "Tailscale 미연결": "Tailscale not connected",
         "연결": "Connection",
         "모드": "Mode",
         "서버": "Server",
@@ -210,6 +211,55 @@ STRINGS: dict[str, dict[str, str]] = {
         "업데이트 준비 실패 — 릴리스 페이지를 엽니다": "Update preparation failed — opening the release page",
         "v{version} 로 업데이트됐습니다": "Updated to v{version}",
         "업데이트가 설치되지 않았습니다 (로그: {path})": "The update was not installed (log: {path})",
+
+        # ui/components.py (macOS 편집 메뉴 / 우클릭 메뉴)
+        "편집": "Edit",
+        "잘라내기": "Cut",
+        "복사": "Copy",
+        "붙여넣기": "Paste",
+        "전체 선택": "Select All",
+
+        # ui/history_window.py / main.py (_make_preview)
+        "[이미지]": "[Image]",
+        "[파일 {n}개]": "[{n} files]",
+        "[파일]": "[File]",
+        "[알 수 없음]": "[Unknown]",
+
+        # main.py (임시 정리 · 서버 시작 실패 · 파일 표시 · 전송 알림 · FAIL_REASON_INFO)
+        "{deleted}개 삭제 · {size} 회수": "{deleted} deleted · {size} reclaimed",
+        "서버 시작 실패: 포트 {port}을(를) 사용할 수 없습니다 ({error}). "
+        "다른 프로그램이 포트를 사용 중이거나 권한이 없을 수 있습니다. "
+        "설정에서 포트를 변경해보세요.": (
+            "Server failed to start: port {port} is unavailable ({error}). "
+            "Another app may be using it or permission is denied. "
+            "Try changing the port in Settings."
+        ),
+        "외 {n}개": "+{n} more",
+        "{n}개 파일": "{n} files",
+        "전송 시작": "Sending",
+        "전송 완료": "Sent",
+        "수신 시작": "Receiving",
+        "수신 완료": "Received",
+        "원본에서 새로 복사됨 — 이전 파일은 받을 수 없음": (
+            "Copied again on source — previous file unavailable"
+        ),
+        "전송 유효시간 만료 — 원본에서 다시 복사해주세요": (
+            "Transfer expired — copy again on the source PC"
+        ),
+        "원본 파일이 삭제/이동됨": "Source file was deleted or moved",
+        "전송 정보가 만료됨 — 원본에서 다시 복사해주세요": (
+            "Transfer info expired — copy again on the source PC"
+        ),
+        "원본 PC 연결 끊김": "Source PC disconnected",
+        "전송 중 오류 발생": "Transfer error",
+        "전송이 취소됨": "Transfer cancelled",
+        "데이터 손상 감지": "Data corruption detected",
+        "파일 조립 실패": "Failed to assemble file",
+        "원본 측 오류": "Source PC error",
+        "응답 시간 초과": "Timed out",
+        "저장 공간 부족": "Not enough disk space",
+        "저장 중 오류(권한/디스크)": "Save error (permission or disk)",
+        "알 수 없는 오류": "Unknown error",
     },
 }
 

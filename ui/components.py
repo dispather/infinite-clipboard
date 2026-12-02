@@ -33,6 +33,7 @@ import customtkinter as ctk
 from PIL import Image
 
 from ui import theme as t
+from ui.i18n import get_language, t as tr
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -43,7 +44,7 @@ _icon_cache: dict[tuple[str, int, str], ctk.CTkImage] = {}
 _missing_icons: set[tuple[str, int, str]] = set()
 
 
-def enable_mac_clipboard_shortcuts(root) -> None:
+def enable_mac_clipboard_shortcuts(root, lang: Optional[str] = None) -> None:
     """macOS 에서 클립보드 단축키 + 우클릭 컨텍스트 메뉴 활성화.
 
     macOS Tk 는 Cmd-* 를 메뉴바가 먼저 가로채기 때문에 bind_class 만으로는
@@ -62,6 +63,13 @@ def enable_mac_clipboard_shortcuts(root) -> None:
     if getattr(root, "_mac_clipboard_bound", False):
         return
 
+    if lang is None:
+        try:
+            from config import load_config
+            lang = get_language(load_config(persist_corrections=False))
+        except Exception:
+            lang = get_language(None)
+
     import tkinter as tk
 
     # ── 표준 Edit 메뉴바 등록 (Cmd 키 라우팅 개선) ─────────────────────
@@ -77,16 +85,16 @@ def enable_mac_clipboard_shortcuts(root) -> None:
                 except Exception:
                     pass
 
-        edit_menu.add_command(label="잘라내기", accelerator="Cmd+X",
+        edit_menu.add_command(label=tr("잘라내기", lang), accelerator="Cmd+X",
                               command=lambda: _focused_event("Cut"))
-        edit_menu.add_command(label="복사", accelerator="Cmd+C",
+        edit_menu.add_command(label=tr("복사", lang), accelerator="Cmd+C",
                               command=lambda: _focused_event("Copy"))
-        edit_menu.add_command(label="붙여넣기", accelerator="Cmd+V",
+        edit_menu.add_command(label=tr("붙여넣기", lang), accelerator="Cmd+V",
                               command=lambda: _focused_event("Paste"))
         edit_menu.add_separator()
-        edit_menu.add_command(label="전체 선택", accelerator="Cmd+A",
+        edit_menu.add_command(label=tr("전체 선택", lang), accelerator="Cmd+A",
                               command=lambda: _focused_event("SelectAll"))
-        menubar.add_cascade(label="편집", menu=edit_menu)
+        menubar.add_cascade(label=tr("편집", lang), menu=edit_menu)
         root.configure(menu=menubar)
     except Exception:
         pass  # 메뉴바 실패해도 우클릭은 살리기
@@ -95,11 +103,11 @@ def enable_mac_clipboard_shortcuts(root) -> None:
     def _show_context_menu(event):
         widget = event.widget
         menu = tk.Menu(widget, tearoff=0)
-        menu.add_command(label="잘라내기",
+        menu.add_command(label=tr("잘라내기", lang),
                          command=lambda: widget.event_generate("<<Cut>>"))
-        menu.add_command(label="복사",
+        menu.add_command(label=tr("복사", lang),
                          command=lambda: widget.event_generate("<<Copy>>"))
-        menu.add_command(label="붙여넣기",
+        menu.add_command(label=tr("붙여넣기", lang),
                          command=lambda: widget.event_generate("<<Paste>>"))
         try:
             menu.tk_popup(event.x_root, event.y_root)

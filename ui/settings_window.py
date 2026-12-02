@@ -227,7 +227,7 @@ class SettingsWindow(customtkinter.CTkToplevel):
         # — Badge 내부 색상표가 바뀌어도 이 호출부는 영향받지 않음.
         self._ts_badge.set_variant(
             "ok" if ip else "muted",
-            text=f"● Tailscale {ip}" if ip else "Tailscale 미연결",
+            text=f"● Tailscale {ip}" if ip else tr("Tailscale 미연결", self._lang),
         )
         # 자동 버튼 — 서버 모드로 전환돼 disabled 상태면 그대로 둔다
         # (_on_mode_changed 의 disabled 색을 덮어쓰지 않기 위함)
