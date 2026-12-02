@@ -78,6 +78,14 @@ def _detect_tailscale_ip() -> str:
         return ""
 
 
+def _detect_tailscale_peers() -> list[dict]:
+    try:
+        from core.tailscale import get_tailscale_peers
+        return get_tailscale_peers()
+    except Exception:
+        return []
+
+
 class SettingsWindow(customtkinter.CTkToplevel):
     """설정 창 — 4섹션 그룹핑."""
 
@@ -118,7 +126,13 @@ class SettingsWindow(customtkinter.CTkToplevel):
         # (Tk 는 스레드 안전하지 않음 — transfer_window.py 의 상태파일 폴링과
         # 동일하게, 백그라운드 스레드는 위젯을 직접 건드리지 않는다).
         self._tailscale_ip = ""
+        self._tailscale_peers: list[dict] = []
         self._tailscale_ip_ready = False
+        self._peer_picker_open = False
+        self._peers_refresh_seq = 0
+        self._peers_refresh_result = None
+        self._peer_buttons: list = []
+        self._copy_after_ids: dict[str, str] = {}
         threading.Thread(target=self._detect_tailscale_bg, daemon=True).start()
 
         self.title(f"Infinite Clipboard · {tr('설정', self._lang)}")
@@ -163,6 +177,7 @@ class SettingsWindow(customtkinter.CTkToplevel):
         # 이미 self 에 직접 pack(side="bottom") 했으므로 스크롤 영역 밖에 고정.
         container = customtkinter.CTkScrollableFrame(self, fg_color="transparent")
         container.pack(fill="both", expand=True, padx=t.SP[4], pady=(t.SP[4], 0))
+        self._container = container
 
         # ── 헤더: 창 제목 + Tailscale 상태 인디케이터 ──
         header = customtkinter.CTkFrame(container, fg_color="transparent")
@@ -179,9 +194,13 @@ class SettingsWindow(customtkinter.CTkToplevel):
         self._ts_badge.pack(side="right")
 
         # ── 섹션 1. 연결 ──
-        sec_conn = SectionCard(container)
-        sec_conn.pack(fill="x", pady=(0, t.SP[3]))
-        self._build_section_connection(sec_conn, config)
+        self._sec_conn = SectionCard(container)
+        self._sec_conn.pack(fill="x", pady=(0, t.SP[3]))
+        self._build_section_connection(self._sec_conn, config)
+
+        # ── 서버 모드 전용: 다른 PC 입력값 카드 ──
+        self._pairing_card = SectionCard(container)
+        self._build_server_pairing_card(self._pairing_card, config)
 
         # ── 섹션 2. 인증 ──
         sec_auth = SectionCard(container)
@@ -214,14 +233,21 @@ class SettingsWindow(customtkinter.CTkToplevel):
     def _detect_tailscale_bg(self) -> None:
         """백그라운드 스레드 — Tk 위젯을 직접 건드리지 않고 결과만 저장."""
         self._tailscale_ip = _detect_tailscale_ip()
+        self._tailscale_peers = _detect_tailscale_peers()
         self._tailscale_ip_ready = True
 
     def _poll_tailscale_result(self) -> None:
-        """메인 스레드 폴링 — 백그라운드 조회가 끝나면 배지/버튼을 갱신."""
+        """메인 스레드 폴링 — 백그라운드 조회가 끝나면 배지/버튼/카드를 갱신."""
+        if not self.winfo_exists():
+            return
         if not self._tailscale_ip_ready:
             self.after(150, self._poll_tailscale_result)
             return
 
+        self._apply_tailscale_state()
+
+    def _apply_tailscale_state(self) -> None:
+        """조회된 Tailscale IP/피어 결과를 헤더 배지, 피어 버튼, 서버 카드에 반영."""
         ip = self._tailscale_ip
         # 리뷰 발견: Badge._VARIANTS(private) 를 직접 읽는 대신 공개 메서드 사용
         # — Badge 내부 색상표가 바뀌어도 이 호출부는 영향받지 않음.
@@ -229,14 +255,18 @@ class SettingsWindow(customtkinter.CTkToplevel):
             "ok" if ip else "muted",
             text=f"● Tailscale {ip}" if ip else tr("Tailscale 미연결", self._lang),
         )
-        # 자동 버튼 — 서버 모드로 전환돼 disabled 상태면 그대로 둔다
+        # 피어 선택 버튼 — 서버 모드로 전환돼 disabled 상태면 그대로 둔다
         # (_on_mode_changed 의 disabled 색을 덮어쓰지 않기 위함)
-        if self._detect_btn.cget("state") != "disabled":
-            self._detect_btn.configure(
-                fg_color=t.signal_ok if ip else t.relay_raised,
-                hover_color=t.signal_ok_hi if ip else t.whisper_line_hi,
-                text_color=t.tray_bg if ip else t.spool_label,
+        if self._peer_btn.cget("state") != "disabled":
+            has_peers = bool(self._tailscale_peers)
+            self._peer_btn.configure(
+                fg_color=t.signal_ok if has_peers else t.relay_raised,
+                hover_color=t.signal_ok_hi if has_peers else t.whisper_line_hi,
+                text_color=t.tray_bg if has_peers else t.terminal_text,
             )
+        self._refresh_pairing_card()
+        if self._peer_picker_open:
+            self._render_peer_list()
 
     # ─── 섹션 빌더 ──────────────────────────────────────────────────
 
@@ -263,22 +293,37 @@ class SettingsWindow(customtkinter.CTkToplevel):
         self._mode_seg.pack(side="left", fill="x", expand=True)
         row_mode.pack(fill="x", pady=(0, t.SP[2]))
 
-        # 호스트 (클라이언트 모드)
-        row_host = FormRow(inner, tr("호스트", self._lang), label_width=self._label_width)
-        self._host_entry = self._make_entry(row_host)
+        # 호스트 (클라이언트 모드) — B3/A3: 자기 PC IP 자동 기입 제거, 피어 선택기 제공
+        self._conn_inner = inner
+        self._row_host = FormRow(inner, tr("호스트", self._lang), label_width=self._label_width)
+        self._host_entry = self._make_entry(
+            self._row_host,
+            placeholder_text=tr("서버 PC 주소 (예: 100.64.0.1)", self._lang),
+        )
         self._host_entry.pack(side="left", fill="x", expand=True, padx=(0, t.SP[1]))
         self._host_entry.insert(0, config.server_host)
-        self._detect_btn = customtkinter.CTkButton(
-            row_host, text=tr("자동", self._lang), width=48, height=32,
+        peer_btn_text = tr("피어 선택", self._lang)
+        peer_btn_w = max(78, measure_text_width(self, (t.FAMILY, 11, "bold"), [peer_btn_text]) + 20)
+        self._peer_btn = customtkinter.CTkButton(
+            self._row_host, text=peer_btn_text, width=peer_btn_w, height=32,
             corner_radius=t.RADIUS["md"],
-            fg_color=t.signal_ok if self._tailscale_ip else t.relay_raised,
-            hover_color=t.signal_ok_hi if self._tailscale_ip else t.whisper_line_hi,
-            text_color=t.tray_bg if self._tailscale_ip else t.spool_label,
+            fg_color=t.relay_raised,
+            hover_color=t.whisper_line_hi,
+            border_color=t.whisper_line_hi,
+            border_width=1,
+            text_color=t.terminal_text,
+            text_color_disabled=t.spool_mute,
             font=(t.FAMILY, 11, "bold"),
-            command=self._auto_detect_ip,
+            command=self._toggle_peer_picker,
         )
-        self._detect_btn.pack(side="left")
-        row_host.pack(fill="x", pady=(0, t.SP[2]))
+        self._peer_btn.pack(side="left")
+        self._row_host.pack(fill="x", pady=(0, t.SP[2]))
+
+        # 인라인 피어 선택 패널 ("피어 선택" 클릭 시 _row_host 바로 아래에 표시)
+        self._peer_panel = customtkinter.CTkFrame(
+            inner, fg_color=t.tray_bg, corner_radius=t.RADIUS["md"],
+            border_color=t.whisper_line, border_width=1,
+        )
 
         # 포트
         row_port = FormRow(inner, tr("포트", self._lang), label_width=self._label_width)
@@ -288,6 +333,8 @@ class SettingsWindow(customtkinter.CTkToplevel):
         self._port_entry.configure(
             validate="key", validatecommand=(self.register(self._validate_port), "%P"),
         )
+        self._port_entry.bind("<KeyRelease>", lambda _e=None: self._refresh_pairing_card(), add="+")
+        self._port_entry.bind("<FocusOut>", lambda _e=None: self._refresh_pairing_card(), add="+")
         row_port.pack(fill="x", pady=(0, t.SP[2]))
 
         # v2.2 R2: 서버 bind 주소 (Server 모드 전용)
@@ -320,23 +367,110 @@ class SettingsWindow(customtkinter.CTkToplevel):
         )
         self._update_bind_warning(tr(initial_bind, self._lang))
 
+    def _build_server_pairing_card(self, parent, config) -> None:
+        """서버 모드 전용 — 다른 PC(클라이언트)에 입력해야 할 값을 한눈에 보고 복사."""
+        inner = self._section_inner(parent)
+
+        header = customtkinter.CTkFrame(inner, fg_color="transparent")
+        header.pack(fill="x", pady=(0, t.SP[1]))
+        SectionHeader(header, title=tr("다른 PC 입력값", self._lang)).pack(side="left")
+
+        self._pairing_copy_feedback = customtkinter.CTkLabel(
+            header, text="", font=t.FONT_META, text_color=t.signal_ok,
+        )
+        self._pairing_copy_feedback.pack(side="right", padx=(t.SP[2], 0))
+
+        self._copy_all_btn = SecondaryButton(
+            header, text=tr("전체 복사", self._lang),
+            command=self._copy_all_pairing_info,
+            width=84,
+        )
+        self._copy_all_btn.pack(side="right")
+
+        customtkinter.CTkLabel(
+            inner,
+            text=tr("다른 PC를 클라이언트 모드로 설정할 때 아래 값을 입력하세요", self._lang),
+            font=t.FONT_META, text_color=t.spool_dim, anchor="w",
+            wraplength=self._CAPTION_WRAP, justify="left",
+        ).pack(fill="x", pady=(0, t.SP[2]))
+
+        # 호스트 (이 서버 PC의 Tailscale IP)
+        row_srv_ip = FormRow(inner, tr("호스트", self._lang), label_width=self._label_width)
+        self._srv_ip_label = customtkinter.CTkLabel(
+            row_srv_ip, text=tr("Tailscale 확인 중…", self._lang),
+            font=t.FONT_MONO, text_color=t.spool_dim, anchor="w",
+        )
+        self._srv_ip_label.pack(side="left", fill="x", expand=True, padx=(0, t.SP[1]))
+        self._srv_ip_copy_btn = IconButton(
+            row_srv_ip, icon_name="copy",
+            command=self._copy_server_ip,
+            tooltip=tr("호스트 주소 복사", self._lang),
+        )
+        self._srv_ip_copy_btn.pack(side="left")
+        row_srv_ip.pack(fill="x", pady=(0, t.SP[1]))
+
+        # 포트
+        row_srv_port = FormRow(inner, tr("포트", self._lang), label_width=self._label_width)
+        self._srv_port_label = customtkinter.CTkLabel(
+            row_srv_port, text=str(config.port),
+            font=t.FONT_MONO, text_color=t.terminal_text, anchor="w",
+        )
+        self._srv_port_label.pack(side="left", fill="x", expand=True, padx=(0, t.SP[1]))
+        self._srv_port_copy_btn = IconButton(
+            row_srv_port, icon_name="copy",
+            command=self._copy_server_port,
+            tooltip=tr("포트 복사", self._lang),
+        )
+        self._srv_port_copy_btn.pack(side="left")
+        row_srv_port.pack(fill="x", pady=(0, t.SP[1]))
+
+        # 인증 키
+        row_srv_key = FormRow(inner, tr("인증 키", self._lang), label_width=self._label_width)
+        self._srv_key_label = customtkinter.CTkLabel(
+            row_srv_key, text=config.auth_key,
+            font=t.FONT_MONO, text_color=t.terminal_text, anchor="w",
+            wraplength=230, justify="left",
+        )
+        self._srv_key_label.pack(side="left", fill="x", expand=True, padx=(0, t.SP[1]))
+        self._srv_key_copy_btn = IconButton(
+            row_srv_key, icon_name="copy",
+            command=self._copy_auth_key_from_card,
+            tooltip=tr("인증 키 복사", self._lang),
+        )
+        self._srv_key_copy_btn.pack(side="left")
+        row_srv_key.pack(fill="x")
+
     def _build_section_auth(self, parent, config):
         inner = self._section_inner(parent)
-        SectionHeader(inner, title=tr("인증", self._lang)).pack(fill="x", pady=(0, t.SP[3]))
+        auth_header = customtkinter.CTkFrame(inner, fg_color="transparent")
+        auth_header.pack(fill="x", pady=(0, t.SP[3]))
+        SectionHeader(auth_header, title=tr("인증", self._lang)).pack(side="left")
+        self._auth_copy_feedback = customtkinter.CTkLabel(
+            auth_header, text="", font=t.FONT_META, text_color=t.signal_ok,
+        )
+        self._auth_copy_feedback.pack(side="right")
 
-        # 인증 키 + 눈 아이콘 버튼
+        # 인증 키 + 눈 아이콘 버튼 + 복사 버튼
         row_key = FormRow(inner, tr("인증 키", self._lang), label_width=self._label_width)
         self._auth_entry = self._make_entry(row_key, font=t.FONT_MONO)
         self._auth_entry.pack(side="left", fill="x", expand=True, padx=(0, t.SP[1]))
         self._auth_entry.insert(0, config.auth_key)
         self._auth_entry.configure(show="•")
+        self._auth_entry.bind("<KeyRelease>", lambda _e=None: self._refresh_pairing_card(), add="+")
+        self._auth_entry.bind("<FocusOut>", lambda _e=None: self._refresh_pairing_card(), add="+")
         self._pin_visible = False
         self._eye_btn = IconButton(
             row_key, icon_name="eye",
             command=self._toggle_pin_visibility,
             tooltip=tr("인증 키 표시/숨기기", self._lang),
         )
-        self._eye_btn.pack(side="left")
+        self._eye_btn.pack(side="left", padx=(0, t.SP[1]))
+        self._copy_key_btn = IconButton(
+            row_key, icon_name="copy",
+            command=self._copy_auth_key,
+            tooltip=tr("인증 키 복사", self._lang),
+        )
+        self._copy_key_btn.pack(side="left")
         row_key.pack(fill="x", pady=(0, t.SP[2]))
 
         # M4: 과거 라벨 "Tailscale 자동 인증"은 이 설정이 실제로는 인증을
@@ -616,7 +750,7 @@ class SettingsWindow(customtkinter.CTkToplevel):
                    padx=t.CARD["padding"][0], pady=t.CARD["padding"][1])
         return inner
 
-    def _make_entry(self, parent, font=None):
+    def _make_entry(self, parent, font=None, **kwargs):
         entry = customtkinter.CTkEntry(
             parent,
             height=t.INPUT["height"],
@@ -627,6 +761,7 @@ class SettingsWindow(customtkinter.CTkToplevel):
             text_color=t.INPUT["text_color"],
             placeholder_text_color=t.INPUT["placeholder_color"],
             font=font or t.FONT_BODY,
+            **kwargs,
         )
         # High #3 (2026-07-10 감사): border_color_focus 토큰이 정의만 되고
         # 미배선이라 Tab 이동 시 포커스 위치가 안 보였다 — 여기서 실제 배선.
@@ -639,17 +774,26 @@ class SettingsWindow(customtkinter.CTkToplevel):
         # selected 는 번역된 표시 라벨 — 번역된 "서버" 와 비교
         if selected == tr("서버", self._lang):
             self._host_entry.configure(state="disabled", fg_color=t.tray_bg)
-            self._detect_btn.configure(state="disabled", fg_color=t.relay_raised)
+            self._peer_btn.configure(
+                state="disabled", fg_color=t.tray_bg, text_color=t.spool_mute,
+            )
+            self._hide_peer_picker()
             # v2.2 R2: server 모드일 때만 bind 옵션 활성
             self._bind_seg.configure(state="normal")
+            self._refresh_pairing_card()
+            self._pairing_card.pack(fill="x", pady=(0, t.SP[3]), after=self._sec_conn)
         else:
             self._host_entry.configure(state="normal", fg_color=t.INPUT["fg_color"])
-            self._detect_btn.configure(
+            has_peers = bool(self._tailscale_peers)
+            self._peer_btn.configure(
                 state="normal",
-                fg_color=t.signal_ok if self._tailscale_ip else t.relay_raised,
+                fg_color=t.signal_ok if has_peers else t.relay_raised,
+                hover_color=t.signal_ok_hi if has_peers else t.whisper_line_hi,
+                text_color=t.tray_bg if has_peers else t.terminal_text,
             )
-            # client 모드: bind 옵션 비활성 (의미 없음)
+            # client 모드: bind 옵션 비활성 (의미 없음) + 서버 입력값 카드 숨김
             self._bind_seg.configure(state="disabled")
+            self._pairing_card.pack_forget()
 
     def _update_bind_warning(self, selected: str) -> None:
         """M1: "모든 인터페이스" 선택 시에만 평문 프로토콜 경고 캡션 표시."""
@@ -658,31 +802,286 @@ class SettingsWindow(customtkinter.CTkToplevel):
         else:
             self._bind_warning.pack_forget()
 
-    def _auto_detect_ip(self) -> None:
-        """"자동" 버튼 클릭 — H3: 같은 CLI 조회라 최대 10초 걸릴 수 있어
-        버튼을 잠그고 백그라운드 스레드 + 폴링으로 비동기 처리."""
-        self._detect_btn.configure(state="disabled")
-        self._auto_detect_ip_ready = False
-        threading.Thread(target=self._auto_detect_ip_bg, daemon=True).start()
-        self.after(100, self._poll_auto_detect_ip)
+    def _toggle_peer_picker(self) -> None:
+        """피어 선택 패널을 열거나 닫는다. 열 때 백그라운드에서 피어 목록을 새로 고친다."""
+        if self._peer_btn.cget("state") == "disabled":
+            return
+        if self._peer_picker_open:
+            self._hide_peer_picker()
+        else:
+            self._open_peer_picker()
 
-    def _auto_detect_ip_bg(self) -> None:
-        self._auto_detect_ip_result = _detect_tailscale_ip()
-        self._auto_detect_ip_ready = True
+    def _open_peer_picker(self) -> None:
+        self._peer_picker_open = True
+        self._peer_panel.pack(fill="x", pady=(0, t.SP[2]), after=self._row_host)
+        if self._tailscale_ip_ready:
+            self._render_peer_list()
+        else:
+            self._render_peer_loading()
+        self._refresh_peers_async()
 
-    def _poll_auto_detect_ip(self) -> None:
-        if not self._auto_detect_ip_ready:
-            self.after(150, self._poll_auto_detect_ip)
+    def _hide_peer_picker(self) -> None:
+        self._peer_picker_open = False
+        self._peer_panel.pack_forget()
+
+    def _refresh_peers_async(self) -> None:
+        """H3: Tailscale CLI 조회는 최대 수 초 걸릴 수 있어 백그라운드 스레드 + 폴링으로 처리."""
+        self._peers_refresh_seq += 1
+        seq = self._peers_refresh_seq
+        threading.Thread(
+            target=self._refresh_peers_bg, args=(seq,), daemon=True,
+        ).start()
+        self.after(100, lambda s=seq: self._poll_peers_refresh(s))
+
+    def _refresh_peers_bg(self, seq: int) -> None:
+        ip = _detect_tailscale_ip()
+        peers = _detect_tailscale_peers()
+        self._peers_refresh_result = (seq, ip, peers)
+
+    def _poll_peers_refresh(self, seq: int) -> None:
+        if not self.winfo_exists() or seq != self._peers_refresh_seq:
+            return
+        res = self._peers_refresh_result
+        if res is None or res[0] != seq:
+            self.after(100, lambda s=seq: self._poll_peers_refresh(s))
+            return
+        _, ip, peers = res
+        self._tailscale_ip = ip
+        self._tailscale_peers = peers
+        self._tailscale_ip_ready = True
+        self._apply_tailscale_state()
+
+    def _clear_peer_panel(self) -> None:
+        for child in self._peer_panel.winfo_children():
+            child.destroy()
+        self._peer_buttons = []
+
+    def _render_peer_loading(self) -> None:
+        self._clear_peer_panel()
+        box = customtkinter.CTkFrame(self._peer_panel, fg_color="transparent")
+        box.pack(fill="x", padx=t.SP[2], pady=t.SP[2])
+        customtkinter.CTkLabel(
+            box, text=tr("Tailscale 피어 조회 중…", self._lang),
+            font=t.FONT_META, text_color=t.spool_dim, anchor="w",
+        ).pack(fill="x")
+
+    def _render_peer_list(self) -> None:
+        self._clear_peer_panel()
+        box = customtkinter.CTkFrame(self._peer_panel, fg_color="transparent")
+        box.pack(fill="x", padx=t.SP[2], pady=t.SP[2])
+
+        top = customtkinter.CTkFrame(box, fg_color="transparent")
+        top.pack(fill="x", pady=(0, t.SP[1]))
+        customtkinter.CTkLabel(
+            top, text=tr("같은 Tailscale 계정의 PC 선택", self._lang),
+            font=t.FONT_META, text_color=t.spool_label, anchor="w",
+        ).pack(side="left")
+        customtkinter.CTkButton(
+            top, text=tr("닫기", self._lang),
+            width=48, height=22,
+            corner_radius=t.BTN["ghost"]["radius"],
+            fg_color=t.BTN["ghost"]["fg_color"],
+            hover_color=t.BTN["ghost"]["hover_color"],
+            text_color=t.BTN["ghost"]["text_color"],
+            font=t.FONT_META,
+            command=self._hide_peer_picker,
+        ).pack(side="right")
+
+        if not self._tailscale_peers:
+            msg = (
+                tr(
+                    "연결 가능한 다른 Tailscale 피어가 없습니다. 서버 PC에서 Tailscale이 실행 중인지 확인하세요.",
+                    self._lang,
+                )
+                if self._tailscale_ip
+                else tr(
+                    "Tailscale에 연결되어 있지 않습니다. Tailscale을 켜거나 서버 IP를 직접 입력하세요.",
+                    self._lang,
+                )
+            )
+            customtkinter.CTkLabel(
+                box, text=msg,
+                font=t.FONT_META,
+                text_color=t.spool_dim if self._tailscale_ip else t.signal_wait,
+                anchor="w", wraplength=self._CAPTION_WRAP - t.SP[4], justify="left",
+            ).pack(fill="x", pady=(t.SP[1], 0))
             return
 
-        ip = self._auto_detect_ip_result
-        self._detect_btn.configure(state="normal")
-        if ip:
+        for peer in self._tailscale_peers:
+            online = bool(peer.get("online", False))
+            name = peer.get("name", "")
+            ip = peer.get("ip", "")
+            if online:
+                label_text = f"●  {name}  ·  {ip}"
+            else:
+                label_text = f"○  {name}  ·  {ip} ({tr('오프라인', self._lang)})"
+            btn = customtkinter.CTkButton(
+                box,
+                text=label_text,
+                height=28,
+                corner_radius=t.RADIUS["sm"],
+                fg_color="transparent",
+                hover_color=t.hover_surface,
+                text_color=t.terminal_text if online else t.spool_dim,
+                font=t.FONT_BODY if online else t.FONT_META,
+                anchor="w",
+                command=lambda p=peer: self._select_peer(p),
+            )
+            btn.pack(fill="x", pady=1)
+            self._peer_buttons.append(btn)
+
+        enable_mousewheel_scroll(self._container)
+
+    def _select_peer(self, peer: dict) -> None:
+        """선택한 피어의 Tailscale IP를 호스트 입력칸에 채우고 패널을 닫는다."""
+        ip = (peer.get("ip") or "").strip()
+        if not ip:
+            return
+        if self._host_entry.cget("state") != "disabled":
             self._host_entry.delete(0, "end")
             self._host_entry.insert(0, ip)
-            self._detect_btn.configure(fg_color=t.signal_ok)
+        self._hide_peer_picker()
+
+    def _refresh_pairing_card(self) -> None:
+        """서버 모드 「다른 PC 입력값」 카드 표시 값을 최신 상태와 맞춘다."""
+        if not hasattr(self, "_srv_ip_label"):
+            return
+        if not self._tailscale_ip_ready:
+            self._srv_ip_label.configure(
+                text=tr("Tailscale 확인 중…", self._lang), text_color=t.spool_dim,
+            )
+            self._srv_ip_copy_btn.configure(state="disabled")
+        elif self._tailscale_ip:
+            self._srv_ip_label.configure(
+                text=self._tailscale_ip, text_color=t.signal_ok,
+            )
+            self._srv_ip_copy_btn.configure(state="normal")
         else:
-            self._detect_btn.configure(fg_color=t.signal_fail)
+            self._srv_ip_label.configure(
+                text=tr("Tailscale 미연결", self._lang), text_color=t.signal_wait,
+            )
+            self._srv_ip_copy_btn.configure(state="disabled")
+
+        port_val = self._port_entry.get().strip() or str(self._config.port)
+        self._srv_port_label.configure(text=port_val)
+
+        key_val = self._auth_entry.get()
+        self._srv_key_label.configure(text=key_val if key_val else "-")
+        self._srv_key_copy_btn.configure(state="normal" if key_val else "disabled")
+
+    def _copy_to_clipboard(self, text: str) -> bool:
+        """텍스트를 OS 클립보드에 복사한다."""
+        if not text:
+            return False
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(text)
+            self.update_idletasks()
+            return True
+        except Exception:
+            return False
+
+    def _show_copy_feedback(
+        self,
+        btn=None,
+        feedback_label=None,
+        token_key: str = "auth",
+        feedback_key: Optional[str] = None,
+    ) -> None:
+        """복사 완료 시각 피드백(아이콘 전환 + '복사됨' 안내)을 잠깐 표시한 뒤 복원."""
+        if btn is not None:
+            prev_id = self._copy_after_ids.pop(token_key, None)
+            if prev_id is not None:
+                try:
+                    self.after_cancel(prev_id)
+                except Exception:
+                    pass
+            btn.configure(
+                image=load_icon("circle-check", size=20, color="accent"),
+                fg_color=t.badge_bg_ok,
+            )
+
+            def _reset_btn(b=btn, k=token_key):
+                if not self.winfo_exists():
+                    return
+                b.configure(
+                    image=load_icon("copy", size=20, color="text"),
+                    fg_color=t.BTN["icon"]["fg_color"],
+                )
+                self._copy_after_ids.pop(k, None)
+
+            self._copy_after_ids[token_key] = self.after(1500, _reset_btn)
+
+        if feedback_label is not None:
+            fkey = feedback_key or f"{token_key}_label"
+            prev_fid = self._copy_after_ids.pop(fkey, None)
+            if prev_fid is not None:
+                try:
+                    self.after_cancel(prev_fid)
+                except Exception:
+                    pass
+            feedback_label.configure(text=tr("복사됨", self._lang))
+
+            def _reset_label(lbl=feedback_label, k=fkey):
+                if not self.winfo_exists():
+                    return
+                lbl.configure(text="")
+                self._copy_after_ids.pop(k, None)
+
+            self._copy_after_ids[fkey] = self.after(1500, _reset_label)
+
+    def _copy_auth_key(self) -> None:
+        if self._copy_to_clipboard(self._auth_entry.get()):
+            self._show_copy_feedback(
+                btn=self._copy_key_btn,
+                feedback_label=self._auth_copy_feedback,
+                token_key="auth",
+            )
+
+    def _copy_server_ip(self) -> None:
+        if self._tailscale_ip and self._copy_to_clipboard(self._tailscale_ip):
+            self._show_copy_feedback(
+                btn=self._srv_ip_copy_btn,
+                feedback_label=self._pairing_copy_feedback,
+                token_key="card_ip",
+                feedback_key="card_feedback",
+            )
+
+    def _copy_server_port(self) -> None:
+        port_val = self._port_entry.get().strip() or str(self._config.port)
+        if self._copy_to_clipboard(port_val):
+            self._show_copy_feedback(
+                btn=self._srv_port_copy_btn,
+                feedback_label=self._pairing_copy_feedback,
+                token_key="card_port",
+                feedback_key="card_feedback",
+            )
+
+    def _copy_auth_key_from_card(self) -> None:
+        if self._copy_to_clipboard(self._auth_entry.get()):
+            self._show_copy_feedback(
+                btn=self._srv_key_copy_btn,
+                feedback_label=self._pairing_copy_feedback,
+                token_key="card_key",
+                feedback_key="card_feedback",
+            )
+
+    def _copy_all_pairing_info(self) -> None:
+        ip_val = self._tailscale_ip or tr("Tailscale 미연결", self._lang)
+        port_val = self._port_entry.get().strip() or str(self._config.port)
+        key_val = self._auth_entry.get()
+        summary = (
+            f"{tr('호스트', self._lang)}: {ip_val}\n"
+            f"{tr('포트', self._lang)}: {port_val}\n"
+            f"{tr('인증 키', self._lang)}: {key_val}"
+        )
+        if self._copy_to_clipboard(summary):
+            self._show_copy_feedback(
+                btn=None,
+                feedback_label=self._pairing_copy_feedback,
+                token_key="card_all",
+                feedback_key="card_feedback",
+            )
 
     def _toggle_pin_visibility(self) -> None:
         self._pin_visible = not self._pin_visible
