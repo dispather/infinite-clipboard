@@ -121,6 +121,9 @@ STRINGS: dict[str, dict[str, str]] = {
         "닫기": "Close",
 
         # ui/tray.py 메뉴 + ui/tray_status.py 상태 줄 (2026-09-28 UX 검토 B1)
+        "클립보드 다시 보내기": "Resend Clipboard",
+        "보낼 로컬 클립보드 내용이 없습니다": "No local clipboard content to send",
+        "연결된 기기가 없습니다": "No connected devices",
         "로그 보기": "View Log",
         # 에러 로그(d1) — ui/tray.py · ui/settings_window.py · main.py 알림
         "로그 폴더 열기": "Open Log Folder",

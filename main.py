@@ -6,6 +6,8 @@ core 모듈 조립: config → Network → ClipboardManager → 이벤트 연결
 
 import sys
 import os
+import io
+import hashlib
 import time
 import argparse
 import logging
@@ -229,6 +231,38 @@ FAIL_REASON_INFO = {
     "fetch_empty": ("알 수 없는 오류", True),
 }
 
+# 수신 클립보드 쓰기 실패(Windows OpenClipboard 외부 앱 점유 등) 시 백그라운드 재시도 설정
+CLIP_WRITE_RETRY_WINDOW_SECONDS = 3.0
+CLIP_WRITE_RETRY_INTERVAL_SECONDS = 0.25
+
+# Windows 사용자 붙여넣기 식별 시에도 OS 즉시 훅(등록 직후 0.35초 내)은 차단하는 최소 하한
+HARD_PEEK_GRACE_SECONDS = 0.35
+
+# 방금 받은 원격 이미지가 클라우드 클립보드/RDP 로 재압축돼 로컬 복사로 돌아오는 반사 억제 창(초)
+OFFER_ECHO_SUPPRESS_SECONDS = 10.0
+
+# 같은 파일/이미지 복사가 짧은 시간 내 2회 감지돼 이전 offer 를 supersede 하는 것을 막는 디바운스(초)
+SAME_OFFER_DEBOUNCE_SECONDS = 1.5
+
+
+def _canonical_image_hash(png_bytes: bytes) -> str:
+    """이미지 바이트의 픽셀 기준 SHA-256 다이제스트(67자, 프로토콜 상한 128자 이내).
+
+    OS/클라우드 클립보드 재인코딩으로 PNG 바이트 크기가 달라져도 동일 픽셀이면 같은 값을 낸다.
+    디코딩 불가 바이트는 raw SHA-256 으로 폴백한다.
+    """
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(png_bytes)) as img:
+            rgba = img.convert("RGBA")
+            h = hashlib.sha256()
+            h.update(f"{rgba.width}x{rgba.height}:".encode("ascii"))
+            h.update(rgba.tobytes())
+            return "px:" + h.hexdigest()
+    except Exception:
+        return "raw:" + hashlib.sha256(png_bytes).hexdigest()
+
 
 class InfiniteClipboard:
     """앱 핵심 로직 — 네트워크 + 클립보드 + 파일전송 조립"""
@@ -355,6 +389,11 @@ class InfiniteClipboard:
         # None = 아직 응답한 적 없음. 0.0 으로 두면 monotonic 이 «부팅 뒤 경과»라
         # 켜진 지 60초 안 된 PC 가 첫 요청까지 무시한다(CI 새 러너에서 실측 2026-11-28).
         self._last_log_response = None
+        # 수신 클립보드 쓰기 실패 시 백그라운드 재시도 상태 (재시도 중 모니터 역전송 차단)
+        self._clip_write_lock = threading.Lock()
+        self._clip_write_seq = 0
+        self._pending_clip_write = None
+        self._clip_retry_worker_alive = False
 
     def start(self):
         """앱 시작"""
@@ -447,6 +486,8 @@ class InfiniteClipboard:
     def stop(self):
         """앱 종료"""
         self.running = False
+        with self._clip_write_lock:
+            self._pending_clip_write = None
         if self._error_service is not None:
             self._error_service.stop()
         if self._error_collector is not None:
@@ -1004,35 +1045,129 @@ class InfiniteClipboard:
                         pass
                 # lazy provider 가 클립보드를 소유 중이면(원격 offer placeholder) self-loop
                 # 방지를 위해 읽기 skip — 사용자 로컬 복사 시 소유권 회수되어 자동 재개.
-                if self._is_network_active() and not self._lazy_owns_clipboard():
+                # 수신 클립보드 재시도 대기 중에도 옛 로컬 내용 역발신을 막기 위해 skip.
+                if (self._is_network_active()
+                        and not self._lazy_owns_clipboard()
+                        and not self._has_pending_clip_write()):
                     changed, content_type, content = self.clipboard.has_changed()
 
                     if changed and content is not None:
                         logger.info(f"[클립보드] 변경 감지: {content_type}")
                         if content_type == "files":
                             # v3.0 S2c: eager 전송 대신 offer broadcast (paste 시점 fetch).
-                            self._announce_offer(content)
+                            sent_ok = self._announce_offer(content)
                         elif content_type == "image":
                             # v3.0 S3: 이미지도 lazy — raw bytes 임시 스냅샷 → offer
-                            self._announce_image_offer(content)
+                            sent_ok = self._announce_image_offer(content)
                         else:
                             # 텍스트만 inline 전송 (작고 즉시성 중요)
-                            self._send_clipboard(content_type, content)
-                        self._add_to_history(content_type, content)
+                            sent_ok = self._send_clipboard(content_type, content)
+                        if sent_ok is False:
+                            self.clipboard.invalidate_last_hash()
+                        if sent_ok is not None:
+                            self._add_to_history(content_type, content)
 
             except Exception as e:
                 logger.error(f"클립보드 모니터링 오류: {e}")
 
             time.sleep(self.config.clipboard_check_interval)
 
-    def _send_clipboard(self, content_type, content):
+    def _has_pending_clip_write(self) -> bool:
+        """수신된 클립보드 반영을 백그라운드에서 재시도 중이면 True."""
+        with self._clip_write_lock:
+            return self._pending_clip_write is not None
+
+    def _retry_clipboard_write_loop(self) -> None:
+        """수신 클립보드 쓰기 실패(OpenClipboard 경합 등) 시 짧게 재시도한다."""
+        try:
+            while self.running:
+                with self._clip_write_lock:
+                    task = self._pending_clip_write
+                if task is None:
+                    return
+                if time.monotonic() > task["deadline"]:
+                    with self._clip_write_lock:
+                        if (self._pending_clip_write is not None
+                                and self._pending_clip_write["seq"] == task["seq"]):
+                            self._pending_clip_write = None
+                    logger.warning(
+                        f"[클립보드] 수신 적용 최종 실패 "
+                        f"({CLIP_WRITE_RETRY_WINDOW_SECONDS:.1f}s 재시도 초과): "
+                        f"{task['content_type']}"
+                    )
+                    return
+                ok = self.clipboard.set_clipboard_content(
+                    task["content_type"], task["content"]
+                )
+                if ok:
+                    with self._clip_write_lock:
+                        if (self._pending_clip_write is not None
+                                and self._pending_clip_write["seq"] == task["seq"]):
+                            self._pending_clip_write = None
+                            logger.info(
+                                f"[클립보드] 수신 재시도 적용 성공: {task['content_type']}"
+                            )
+                            return
+                    continue
+                time.sleep(CLIP_WRITE_RETRY_INTERVAL_SECONDS)
+        finally:
+            with self._clip_write_lock:
+                self._clip_retry_worker_alive = False
+                if self.running and self._pending_clip_write is not None:
+                    self._clip_retry_worker_alive = True
+                    threading.Thread(
+                        target=self._retry_clipboard_write_loop,
+                        daemon=True,
+                        name="ic-clip-write-retry",
+                    ).start()
+
+    def _send_clipboard(self, content_type, content) -> bool:
         """클립보드 내용을 네트워크로 전송"""
         data = {"content_type": content_type, "content": content}
 
         if self.config.mode == "server" and self.server:
             self.server.broadcast(MSG_CLIPBOARD, data)
+            return self.connected_clients > 0
         elif self.config.mode == "client" and self.client:
-            self.client.send(MSG_CLIPBOARD, data)
+            return bool(self.client.send(MSG_CLIPBOARD, data))
+        return False
+
+    def resend_current_clipboard(self) -> bool:
+        """[트레이] 현재 로컬 클립보드 내용을 연결된 기기로 즉시 다시 보낸다."""
+        if self._lazy_owns_clipboard():
+            self._notify(
+                t("클립보드 다시 보내기", self._lang),
+                t("보낼 로컬 클립보드 내용이 없습니다", self._lang),
+            )
+            return False
+        content_type, content = self.clipboard.get_clipboard_content()
+        if content_type == "empty" or content is None:
+            self._notify(
+                t("클립보드 다시 보내기", self._lang),
+                t("보낼 로컬 클립보드 내용이 없습니다", self._lang),
+            )
+            return False
+        if not self._is_network_active():
+            self._notify(
+                t("클립보드 다시 보내기", self._lang),
+                t("연결된 기기가 없습니다", self._lang),
+            )
+            return False
+        if content_type == "files":
+            ok = bool(self._announce_offer(content, force=True))
+        elif content_type == "image":
+            ok = bool(self._announce_image_offer(content, force=True))
+        else:
+            ok = self._send_clipboard(content_type, content)
+        if ok:
+            self.clipboard._last_content_hash = self.clipboard._calculate_hash(
+                content_type, content
+            )
+            seq = self.clipboard._read_seq()
+            if seq is not None:
+                self.clipboard._last_seq = seq
+            logger.info(f"[클립보드] 수동 다시 보내기 완료: {content_type}")
+        return ok
 
     def _handle_clipboard_received(self, data):
         """수신된 클립보드 데이터 처리"""
@@ -1044,8 +1179,30 @@ class InfiniteClipboard:
 
         if content_type and content is not None:
             logger.info(f"[클립보드] 수신: {content_type}")
-            self.clipboard.set_clipboard_content(content_type, content)
+            with self._clip_write_lock:
+                self._clip_write_seq += 1
+                seq = self._clip_write_seq
+                self._pending_clip_write = None
+            ok = self.clipboard.set_clipboard_content(content_type, content)
             self._add_to_history(content_type, content)
+            if not ok and self.running:
+                logger.info(
+                    f"[클립보드] 수신 즉시 적용 보류 — 백그라운드 재시도 시작 ({content_type})"
+                )
+                with self._clip_write_lock:
+                    self._pending_clip_write = {
+                        "seq": seq,
+                        "content_type": content_type,
+                        "content": content,
+                        "deadline": time.monotonic() + CLIP_WRITE_RETRY_WINDOW_SECONDS,
+                    }
+                    if not self._clip_retry_worker_alive:
+                        self._clip_retry_worker_alive = True
+                        threading.Thread(
+                            target=self._retry_clipboard_write_loop,
+                            daemon=True,
+                            name="ic-clip-write-retry",
+                        ).start()
 
     def _add_to_history(self, content_type, content):
         """클립보드 이력에 추가 + 파일에 저장.
@@ -1254,12 +1411,14 @@ class InfiniteClipboard:
         elif self.config.mode == "client" and self.client:
             self.client.send(msg_type, data)
 
-    def _send_raw_msg(self, raw_bytes):
+    def _send_raw_msg(self, raw_bytes) -> bool:
         """이미 직렬화된 메시지 전송 헬퍼 (바이너리 프레임용)"""
         if self.config.mode == "server" and self.server:
             self.server.broadcast_raw(raw_bytes)
+            return self.connected_clients > 0
         elif self.config.mode == "client" and self.client:
-            self.client.send_raw(raw_bytes)
+            return bool(self.client.send_raw(raw_bytes))
+        return False
 
     # ── v3.0 S2c: targeted 전송 헬퍼 (한 peer 에게만) ──────────────────
     # 서버 모드: peer 소켓에 직접. 클라이언트 모드: 서버로 보내면 서버가 data/meta 의
@@ -1304,7 +1463,7 @@ class InfiniteClipboard:
 
     # ── v3.0 S2c: lazy offer/fetch 오케스트레이션 ──────────────────────
 
-    def _announce_offer(self, file_paths):
+    def _announce_offer(self, file_paths, force: bool = False):
         """[source] 파일 복사 감지 → 경로/메타만 보관 + MSG_CLIP_OFFER broadcast.
 
         eager 전송 안 함. 데이터는 다른 PC 가 paste(fetch) 하는 시점에만 흐른다.
@@ -1315,10 +1474,10 @@ class InfiniteClipboard:
             metadata = self.file_manager.collect_metadata(file_paths)
         except TransferSizeExceeded as e:
             logger.warning(f"offer 메타데이터 수집 거절: {e}")
-            return
+            return None
         except Exception as e:
             logger.error(f"offer 메타데이터 수집 오류: {e}")
-            return
+            return None
         # offer_id == metadata.transfer_id (둘 다 UUID v4) → offer↔transfer 자연 연결
         offer_id = metadata.transfer_id
         items = [
@@ -1340,12 +1499,13 @@ class InfiniteClipboard:
             )
         except Exception as e:
             logger.error(f"offer 생성 오류: {e}")
-            return
-        self._send_raw_msg(raw)  # broadcast (receiver_peer 없음)
+            return False
+        sent = self._send_raw_msg(raw)  # broadcast (receiver_peer 없음)
         logger.info(
             f"[offer] 알림: {metadata.file_count}개 "
             f"({format_size(metadata.total_size)}) offer={offer_id[:8]}…"
         )
+        return sent
 
     def _offer_image_dir(self):
         """source 측 이미지 offer 스냅샷 임시 디렉토리 (paste 전까지 바이트 보관)."""
@@ -1371,7 +1531,7 @@ class InfiniteClipboard:
                 except OSError as e:
                     logger.debug(f"이미지 offer 스냅샷 삭제 실패 (무시): {e}")
 
-    def _announce_image_offer(self, png_bytes):
+    def _announce_image_offer(self, png_bytes, force: bool = False):
         """[source] 이미지 복사 → 바이트를 임시 파일로 스냅샷 + MSG_CLIP_OFFER(kind=image).
 
         파일과 달리 클립보드 이미지는 디스크 경로가 없으므로, copy 시점에 바이트를
@@ -1383,9 +1543,30 @@ class InfiniteClipboard:
         decode, 로컬 파일 쓰기만 하는 경로에 순수 왕복 오버헤드였음). 네트워크로는
         절대 안 나가므로(offer 는 메타만 broadcast) base64 를 거칠 이유가 없다.
         """
-        self._cleanup_offer_image()  # 이전 이미지 offer 스냅샷 정리
         if not png_bytes:
-            return
+            return None
+        img_hash = _canonical_image_hash(png_bytes)
+        if not force:
+            now = time.time()
+            with self._offer_lock:
+                for ro in self.received_offers.values():
+                    if ro.get("kind") != CLIP_OFFER_KIND_IMAGE:
+                        continue
+                    if (now - ro.get("_registered_at", 0)) >= OFFER_ECHO_SUPPRESS_SECONDS:
+                        continue
+                    ritems = ro.get("items") or []
+                    if ritems and ritems[0].get("hash") == img_hash:
+                        logger.info(
+                            "[offer] 방금 수신한 원격 이미지와 동일 픽셀 감지 — 반사 offer 생략"
+                        )
+                        return None
+                prev = self.current_offer
+                if (prev and prev.get("kind") == CLIP_OFFER_KIND_IMAGE
+                        and prev.get("_content_sig") == img_hash
+                        and (now - prev.get("created_at", 0)) < SAME_OFFER_DEBOUNCE_SECONDS):
+                    logger.debug("[offer] 동일 이미지 초단기 중복 감지 — 발신 생략")
+                    return None
+        self._cleanup_offer_image()  # 이전 이미지 offer 스냅샷 정리
         try:
             tmp_dir = self._offer_image_dir()
             fd, tmp_path = tempfile.mkstemp(prefix="ic_offer_img_", suffix=".png", dir=tmp_dir)
@@ -1393,7 +1574,7 @@ class InfiniteClipboard:
                 f.write(png_bytes)
         except Exception as e:
             logger.error(f"이미지 스냅샷 오류: {e}")
-            return
+            return False
         try:
             metadata = self.file_manager.collect_metadata([tmp_path])
         except Exception as e:
@@ -1402,15 +1583,16 @@ class InfiniteClipboard:
                 os.remove(tmp_path)
             except OSError:
                 pass
-            return
+            return False
         offer_id = metadata.transfer_id
-        items = [{"name": "clipboard.png", "size": len(png_bytes), "hash": ""}]
+        items = [{"name": "clipboard.png", "size": len(png_bytes), "hash": img_hash}]
         created_at = time.time()
         with self._offer_lock:
             self.current_offer = {
                 "offer_id": offer_id, "kind": CLIP_OFFER_KIND_IMAGE,
                 "metadata": metadata, "file_paths": [tmp_path],
                 "created_at": created_at, "_image_temp": tmp_path,
+                "_content_sig": img_hash,
             }
         try:
             raw = self.protocol.create_clip_offer(
@@ -1419,11 +1601,12 @@ class InfiniteClipboard:
             )
         except Exception as e:
             logger.error(f"이미지 offer 생성 오류: {e}")
-            return
-        self._send_raw_msg(raw)  # broadcast
+            return False
+        sent = self._send_raw_msg(raw)  # broadcast
         logger.info(
             f"[offer] 이미지 알림: {format_size(len(png_bytes))} offer={offer_id[:8]}…"
         )
+        return sent
 
     def _ensure_lazy_provider(self):
         """[receiver] 첫 offer 수신 시 OS lazy provider 1회 생성 (없으면 None=fallback)."""
@@ -1818,12 +2001,24 @@ class InfiniteClipboard:
             with self._offer_lock:
                 offer = self.received_offers.get(offer_id)
                 reg_at = offer.get("_registered_at", 0) if offer else 0
-            if reg_at and (time.time() - reg_at) < grace:
-                logger.info(
-                    f"[offer] grace peek 무시 ({time.time() - reg_at:.2f}s < {grace:.1f}s) "
-                    f"— 전송 안 함 offer={offer_id[:8]}…"
+            elapsed = time.time() - reg_at if reg_at else grace
+            if reg_at and elapsed < grace:
+                is_user_paste = (
+                    elapsed >= HARD_PEEK_GRACE_SECONDS
+                    and self.lazy_provider is not None
+                    and getattr(self.lazy_provider, "is_likely_user_paste", lambda: False)()
                 )
-                raise _GracePeek(offer_id)
+                if is_user_paste:
+                    logger.info(
+                        f"[offer] grace 구간 내 사용자 붙여넣기 허용 "
+                        f"({elapsed:.2f}s < {grace:.1f}s) offer={offer_id[:8]}…"
+                    )
+                else:
+                    logger.info(
+                        f"[offer] grace peek 무시 ({elapsed:.2f}s < {grace:.1f}s) "
+                        f"— 전송 안 함 offer={offer_id[:8]}…"
+                    )
+                    raise _GracePeek(offer_id)
         try:
             return self._fetch_offer(offer_id)
         except _GracePeek:

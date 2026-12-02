@@ -210,6 +210,7 @@ class TrayApp:
             yield pystray.MenuItem(line, None, enabled=False)
         if self._status_lines:
             yield pystray.Menu.SEPARATOR
+        yield pystray.MenuItem(tr("클립보드 다시 보내기", lang), self._resend_clipboard)
         yield pystray.MenuItem(tr("클립보드 이력", lang), self._show_history)
         yield pystray.MenuItem(tr("파일 전송", lang), self._show_transfers)
         yield pystray.MenuItem(tr("설정", lang), self._show_settings)
@@ -393,6 +394,12 @@ class TrayApp:
             procs = [p for p in self._window_procs.values() if p is not _SPAWNING]
             self._window_procs.clear()
         return procs
+
+    def _resend_clipboard(self, icon: pystray.Icon, item: pystray.MenuItem) -> None:
+        """현재 로컬 클립보드 내용을 즉시 재전송 (메뉴 스레드 비블로킹)."""
+        threading.Thread(
+            target=self.app.resend_current_clipboard, daemon=True
+        ).start()
 
     def _show_history(self, icon: pystray.Icon, item: pystray.MenuItem) -> None:
         self._launch_window("history")

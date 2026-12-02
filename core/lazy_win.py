@@ -48,7 +48,7 @@ from typing import Optional
 from core.lazy_clipboard import (
     LazyClipboardProvider, FetchedContent, FetchCallback,
     KIND_FILE, KIND_IMAGE, OwnerThreadCall, OwnerThreadBusy,
-    log_fetch_exception,
+    log_fetch_exception, is_windows_user_paste_requester,
 )
 # 모니터(WindowsClipboardHandler)와 OpenClipboard 경합을 직렬화하는 프로세스 전역 락.
 # clipboard_manager 는 비-Windows 안전하게 import 되고 lazy_win 보다 먼저 로드돼 있다.
@@ -138,6 +138,7 @@ class WindowsLazyProvider(LazyClipboardProvider):
         self._wndproc_ref = None  # WndProc 콜백 GC 방지 참조 유지
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        self._in_user_paste_render: bool = False
 
     # ── LazyClipboardProvider 인터페이스 ──────────────────────────────
 
@@ -149,6 +150,10 @@ class WindowsLazyProvider(LazyClipboardProvider):
         # (다른 앱/로컬 복사가 소유권 회수)가 _offer 를 None 으로 비우면 자동 False.
         with self._lock:
             return self._offer is not None
+
+    def is_likely_user_paste(self) -> bool:
+        """WM_RENDERFORMAT 콜백 진행 중에 호출자가 실제 사용자 붙여넣기로 판정되면 True."""
+        return self._in_user_paste_render
 
     def register_offer(self, offer: dict, fetch_callback: FetchCallback) -> bool:
         kind = offer.get("kind") if isinstance(offer, dict) else None
@@ -351,37 +356,61 @@ class WindowsLazyProvider(LazyClipboardProvider):
         except Exception as e:
             return f"<exe 조회 실패: {e}>"
 
-    def _log_requester(self, fmt) -> None:
-        """진단(3.0.2): WM_RENDERFORMAT(=누군가 클립보드 파일/이미지를 읽음)를 유발한
-        프로세스를 로깅한다. 외부 reader(Phone Link/MWB/클립보드 매니저 등)가 등록 직후
-        읽으면 그게 곧 전체 fetch 를 강제 — 그 주체를 특정해 추측을 끝내기 위함.
-        opener_pid == our_pid 면 우리 자신(모니터), 다르면 외부. 동작 변경 없음.
+    def _inspect_requester(self, fmt) -> bool:
+        """진단 + 판별: WM_RENDERFORMAT(=누군가 클립보드 파일/이미지를 읽음)를 유발한
+        프로세스를 식별하고 실제 사용자 붙여넣기 가능성을 반환한다.
         """
-        info = f"fmt={fmt} our_pid={os.getpid()}"
+        our_pid = os.getpid()
+        info = f"fmt={fmt} our_pid={our_pid}"
+        opener_hwnd = None
+        opener_pid = None
+        opener_class = ""
+        opener_exe = ""
+        fg_pid = None
         try:
             # GetOpenClipboardWindow: paste 요청자가 OpenClipboard 한 윈도우 (NULL 핸들로
             # 열었으면 0). win32gui 위치가 불확실해 ctypes user32 로 직접 호출.
             _u32.GetOpenClipboardWindow.restype = ctypes.c_void_p
-            hwnd = _u32.GetOpenClipboardWindow()
-            info += f" opener_hwnd={hwnd}"
-            if hwnd:
+            opener_hwnd = _u32.GetOpenClipboardWindow()
+            info += f" opener_hwnd={opener_hwnd}"
+            if opener_hwnd:
                 try:
-                    info += f" class={win32gui.GetClassName(hwnd)!r}"
+                    opener_class = win32gui.GetClassName(opener_hwnd) or ""
+                    info += f" class={opener_class!r}"
                 except Exception:
                     pass
                 try:
                     import win32process
-                    _tid, pid = win32process.GetWindowThreadProcessId(hwnd)
-                    info += f" opener_pid={pid} exe={self._exe_for_pid(pid)}"
+                    _tid, opener_pid = win32process.GetWindowThreadProcessId(opener_hwnd)
+                    opener_exe = self._exe_for_pid(opener_pid)
+                    info += f" opener_pid={opener_pid} exe={opener_exe}"
                 except Exception as e:
                     info += f" pid_err={e}"
+            _u32.GetForegroundWindow.restype = ctypes.c_void_p
+            fg_hwnd = _u32.GetForegroundWindow()
+            if fg_hwnd:
+                try:
+                    import win32process
+                    _ftid, fg_pid = win32process.GetWindowThreadProcessId(fg_hwnd)
+                    info += f" fg_pid={fg_pid}"
+                except Exception:
+                    pass
         except Exception as e:
             info += f" opener_err={e}"
-        logger.debug(f"[lazy-diag] render requester: {info}")
+        is_user_paste = is_windows_user_paste_requester(
+            our_pid=our_pid,
+            opener_hwnd=opener_hwnd,
+            opener_pid=opener_pid,
+            opener_class=opener_class,
+            opener_exe=opener_exe,
+            fg_pid=fg_pid,
+        )
+        logger.debug(f"[lazy-diag] render requester: {info} user_paste={is_user_paste}")
+        return is_user_paste
 
     def _render(self, fmt) -> None:
         """WM_RENDERFORMAT: 요청 포맷 바이트를 생성해 제공 (클립보드 열지 않음)."""
-        self._log_requester(fmt)  # 진단(3.0.2): 누가 paste-render 를 유발했나
+        is_user_paste = self._inspect_requester(fmt)  # 누가 paste-render 를 유발했나
         with self._lock:
             offer = self._offer
             cb = self._fetch_cb
@@ -391,11 +420,14 @@ class WindowsLazyProvider(LazyClipboardProvider):
         kind = offer.get("kind")
 
         if cache is None:
+            self._in_user_paste_render = is_user_paste
             try:
                 fetched = cb(offer.get("offer_id"))
             except Exception as e:
                 log_fetch_exception(logger, "Windows", "미제공", e)
                 return
+            finally:
+                self._in_user_paste_render = False
             with self._lock:
                 if self._offer is offer:  # fetch 중 supersede 안 됐으면 캐시
                     self._cache = fetched

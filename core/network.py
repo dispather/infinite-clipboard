@@ -76,6 +76,11 @@ CLIENT_RECV_TIMEOUT = 30
 # PING 주기의 2배 — 살아 있는 연결은 여기에 닿지 않아 H1(살아 있는 중복 거부)은 유지.
 STALE_PEER_SECONDS = 2 * CLIENT_RECV_TIMEOUT
 
+# 동일 peer_id 재접속 시 기존 연결(STALE_PEER_SECONDS 이내)이 실제로 살아있는지
+# MSG_PING 으로 능동 확인하는 대기 상한(초). 정상 연결은 수 ms 내 PONG 응답하고,
+# half-open 유령 소켓은 이 시간 내 무응답이므로 60초 블랙아웃 없이 즉시 교체한다.
+DUPLICATE_PEER_PROBE_SECONDS = 1.5
+
 # 서버 → 클라이언트 송신은 소켓마다 전용 writer 스레드(_PeerWriter)가 맡는다. 과거엔
 # 송신 «호출자» 스레드(다른 발신자의 수신 처리 스레드, broadcast 루프)가 직접 sendall
 # 해서, 소켓을 안 읽는 수신자 한 대가 그 호출자를 소켓 타임아웃(30초)까지 붙잡았다
@@ -402,7 +407,10 @@ class NetworkServer:
         with self.clients_lock:
             writers = list(self._writers.values())
             self._writers.clear()
-            for client_socket in list(self.clients.keys()):
+            for client_socket, client_info in list(self.clients.items()):
+                ev = client_info.get("rx_event") if isinstance(client_info, dict) else None
+                if ev is not None:
+                    ev.set()
                 try:
                     client_socket.shutdown(socket.SHUT_RDWR)
                 except OSError:
@@ -539,13 +547,6 @@ class NetworkServer:
                 if is_tailscale_ip(client_ip):
                     logger.info(f"Tailscale peer 인증 성공: {client_ip}")
 
-            # 3. Server → Client: ACK (server HMAC for mutual auth)
-            server_hmac = compute_handshake_hmac(
-                self.auth_key, payload["client_nonce"], server_nonce
-            )
-            ack = self.protocol.create_handshake_ack(server_hmac)
-            sock.sendall(ack)
-
             client_name = payload["name"]
             claimed_peer_id = payload["peer_id"]  # v3.0: 상대가 자기신고한 peer_id
 
@@ -553,12 +554,51 @@ class NetworkServer:
             # 가 유일함을 보장하지 않는다 — 이미 다른 소켓이 같은 peer_id 로
             # 등록돼 있으면 identity squatting(다른 peer 사칭) 또는 targeted
             # relay(_socket_for_peer) 하이재킹 가능성이 있어 거부한다.
-            # client_peer_id(finally 의 on_client_disconnected 에 쓰임) 는
-            # 등록 성공 이후에만 채운다 — 거부된 시도의 peer_id 로 finally 가
-            # main.py 의 self.peers.pop(peer_id) 를 잘못 호출해 진짜 피해자의
-            # 등록을 지우는 것을 방지한다 (HMAC 실패 시의 기존 처리와 동일 패턴).
-            # 예외: 기존 연결이 STALE_PEER_SECONDS 넘게 조용하면 끊긴 연결로 보고
-            # 그 연결을 내보내고 새 연결을 받는다 — 살아 있는 중복만 거부한다.
+            #
+            # 단, 절전 복귀·Wi-Fi/Tailscale 순단 직후 서버에 half-open 유령 소켓이
+            # 남으면 STALE_PEER_SECONDS(60초) 전에도 재접속이 막혀 복사가 통째로
+            # 증발한다. ACK 송신 전에 기존 소켓에 MSG_PING 프로브를 보내
+            # DUPLICATE_PEER_PROBE_SECONDS(1.5초) 안에 응답이 오는 진짜 활성 연결만
+            # 거부하고, 무응답(half-open)이면 즉시 교체한다.
+            probe_started = time.monotonic()
+            fresh_conflicts = []
+            with self.clients_lock:
+                for s, existing in self.clients.items():
+                    if s is sock or existing.get("peer_id") != claimed_peer_id:
+                        continue
+                    if existing.get("evicted"):
+                        continue
+                    if probe_started - existing.get("last_rx", probe_started) <= STALE_PEER_SECONDS:
+                        ev = existing.setdefault("rx_event", threading.Event())
+                        ev.clear()
+                        fresh_conflicts.append((s, existing))
+
+            probed_socks = set()
+            if fresh_conflicts and self.running:
+                ping_bytes = self.protocol.create_message(MSG_PING)
+                probe_deadline = probe_started + DUPLICATE_PEER_PROBE_SECONDS
+                for s, existing in fresh_conflicts:
+                    probed_socks.add(s)
+                    if not self._enqueue(s, ping_bytes, block=False):
+                        continue
+                    ev = existing.get("rx_event")
+                    while self.running:
+                        with self.clients_lock:
+                            still_there = (
+                                self.clients.get(s) is existing
+                                and not existing.get("evicted")
+                            )
+                            responded = existing.get("last_rx", 0.0) >= probe_started
+                        if not still_there or responded:
+                            break
+                        rem = probe_deadline - time.monotonic()
+                        if rem <= 0:
+                            break
+                        if ev is not None:
+                            ev.wait(min(rem, 0.1))
+                        else:
+                            time.sleep(min(rem, 0.05))
+
             now = time.monotonic()
             stale = []
             stale_writers = []
@@ -567,26 +607,40 @@ class NetworkServer:
                 for s, existing in self.clients.items():
                     if s is sock or existing.get("peer_id") != claimed_peer_id:
                         continue
-                    if now - existing.get("last_rx", now) > STALE_PEER_SECONDS:
-                        stale.append((s, existing))
-                    else:
+                    if s in probed_socks:
+                        # 능동 프로브 중 프레임(PONG 등)이 돌아온 연결만 살아 있음
+                        if existing.get("last_rx", 0.0) >= probe_started:
+                            conflict = True
+                            break
+                    elif now - existing.get("last_rx", now) <= STALE_PEER_SECONDS:
                         conflict = True
+                        break
+
                 if not conflict:
-                    for s, existing in stale:
+                    for s, existing in list(self.clients.items()):
+                        if s is sock or existing.get("peer_id") != claimed_peer_id:
+                            continue
                         # 옛 핸들러의 finally 가 disconnect 콜백을 다시 부르지 않게
                         # 표시 — 그 콜백은 아래에서 새 연결 등록 «전» 순서로 부른다.
                         existing["evicted"] = True
+                        ev = existing.get("rx_event")
+                        if ev is not None:
+                            ev.set()
+                        stale.append((s, existing))
                         del self.clients[s]
                         w = self._writers.pop(s, None)
                         if w is not None:
                             stale_writers.append(w)
-                    info = {"name": client_name, "peer_id": claimed_peer_id,
-                            "address": address, "last_rx": now}
+                    info = {
+                        "name": client_name,
+                        "peer_id": claimed_peer_id,
+                        "address": address,
+                        "last_rx": now,
+                        "rx_event": threading.Event(),
+                    }
+                    # ACK 송신 전엔 _writers 에 넣지 않아 broadcast 프레임이 ACK 보다
+                    # 먼저 나가는 것을 막는다.
                     self.clients[sock] = info
-                    self._writers[sock] = _PeerWriter(
-                        sock, f"{client_name}/{claimed_peer_id[:8]}",
-                        on_dead=self._on_writer_dead,
-                    )
 
             if conflict:
                 logger.warning(
@@ -595,16 +649,14 @@ class NetworkServer:
                 )
                 return
 
-            client_peer_id = claimed_peer_id
-
             # 옛 연결의 writer 정지(막혀 있던 송신·대기 중인 발신자를 즉시 풀어 줌)
             for w in stale_writers:
                 w.kill("새 연결로 교체")
 
             for old_sock, old in stale:
-                logger.warning(
+                logger.info(
                     f"옛 연결 교체 — {old['name']} peer={claimed_peer_id[:8]}… 옛 연결이 "
-                    f"{now - old['last_rx']:.0f}초 동안 조용함(끊긴 연결로 판단): "
+                    f"{now - old['last_rx']:.1f}초 동안 조용함(끊긴 연결로 판단): "
                     f"{old.get('address')} → {address}"
                 )
                 # shutdown 만 — 옛 핸들러의 recv 가 깨어나 자기 finally 에서 close 한다.
@@ -619,6 +671,23 @@ class NetworkServer:
                             old_sock, old.get("address"), old["name"], claimed_peer_id)
                     except Exception as e:
                         logger.error(f"on_client_disconnected 콜백 오류: {e}")
+
+            # 3. Server → Client: ACK (중복 거부/옛 연결 정리 후에만 송출)
+            server_hmac = compute_handshake_hmac(
+                self.auth_key, payload["client_nonce"], server_nonce
+            )
+            ack = self.protocol.create_handshake_ack(server_hmac)
+            sock.sendall(ack)
+
+            with self.clients_lock:
+                if not self.running or self.clients.get(sock) is not info or info.get("evicted"):
+                    return
+                self._writers[sock] = _PeerWriter(
+                    sock, f"{client_name}/{claimed_peer_id[:8]}",
+                    on_dead=self._on_writer_dead,
+                )
+
+            client_peer_id = claimed_peer_id
 
             logger.info(
                 f"클라이언트 연결됨 (HMAC v{PROTOCOL_VERSION}): "
@@ -644,6 +713,9 @@ class NetworkServer:
                     if len(data) < msg_len:
                         break
                     info["last_rx"] = time.monotonic()
+                    ev = info.get("rx_event")
+                    if ev is not None:
+                        ev.set()
 
                     message = self.protocol.parse_message(data)
                     if message:
@@ -684,8 +756,11 @@ class NetworkServer:
 
             # 클라이언트 제거 및 정리
             with self.clients_lock:
-                if sock in self.clients:
-                    del self.clients[sock]
+                removed = self.clients.pop(sock, None)
+                if isinstance(removed, dict):
+                    ev = removed.get("rx_event")
+                    if ev is not None:
+                        ev.set()
                 writer = self._writers.pop(sock, None)
             if writer is not None:
                 writer.kill("연결 종료")
@@ -731,6 +806,10 @@ class NetworkServer:
             if mine:
                 del self._writers[writer.sock]
             info = self.clients.pop(writer.sock, None) if mine else None
+            if isinstance(info, dict):
+                ev = info.get("rx_event")
+                if ev is not None:
+                    ev.set()
         if info is not None and self.running and not info.get("evicted"):
             logger.warning(
                 f"수신자 송신 중단 — {info.get('name')} peer={info.get('peer_id', '')[:8]}… "
@@ -1123,6 +1202,10 @@ class NetworkClient:
 
             message = self.protocol.parse_message(data)
             if message:
+                if message.get("type") == MSG_PING:
+                    # keepalive 및 서버의 중복 peer_id 능동 프로브에 전송 계층이 즉시 응답
+                    self.send(MSG_PONG)
+                    return
                 # on_message_received 콜백 호출
                 if self.on_message_received:
                     try:
@@ -1160,29 +1243,36 @@ class NetworkClient:
                 except Exception as cb_err:
                     logger.error(f"on_disconnected 콜백 오류: {cb_err}")
 
-    def send(self, msg_type: str, data: Any = None):
+    def send(self, msg_type: str, data: Any = None) -> bool:
         """
         서버에 메시지를 전송합니다.
 
         Args:
             msg_type: 메시지 타입 (MSG_* 상수)
             data: 전송할 데이터
+
+        Returns:
+            bool: 전송 성공 여부.
         """
         with self._conn_lock:
             if not self.connected or not self.socket:
                 logger.warning("서버에 연결되지 않은 상태에서 전송 시도")
-                return
+                return False
             sock = self.socket
 
         try:
             message_bytes = self.protocol.create_message(msg_type, data)
             with self._write_lock:
                 sock.sendall(message_bytes)
+            return True
         except Exception as e:
             if self.running:
                 logger.error(f"메시지 전송 오류: {e}")
             else:
                 logger.debug(f"종료 중 메시지 전송 정리: {e}")
+            with self._conn_lock:
+                self.connected = False
+            return False
 
     def send_raw(self, raw_message: bytes) -> bool:
         """이미 직렬화된 메시지 바이트를 서버에 전송합니다.

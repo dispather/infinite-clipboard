@@ -80,6 +80,7 @@ def test_menu_items_are_translated_and_status_first():
     texts = [getattr(i, "text", None) for i in items]
     assert texts[0].startswith("● Server running")
     assert items[0].enabled is False
+    assert "Resend Clipboard" in texts
     assert "Clipboard History" in texts and "Quit" in texts
 
 
