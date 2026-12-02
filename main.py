@@ -66,6 +66,7 @@ from core.privacy import detect_sensitive_kind
 from core.lazy_clipboard import get_lazy_provider, FetchedContent, KIND_FILE, KIND_IMAGE, GracePeek
 from core.actionable_notify import get_actionable_notifier
 from core import updater
+from ui import window_guard
 from ui.i18n import get_language, t
 
 # 로깅 설정 — 콘솔 + 파일 이중 출력
@@ -286,6 +287,8 @@ class InfiniteClipboard:
         # 트레이는 장수 프로세스 — 언어를 앱 시작 시점 1회만 계산해 보관(재시작 전제).
         self._lang = get_language(self.config)
         self.running = False
+        self._stop_lock = threading.Lock()
+        self._stopped = False
         self._restart_requested = False
         # 2026-09-29 자동 업데이트(core/updater.py): 앱 종료 «후» 실행할 설치 helper 명령.
         # 설정 재시작(_restart_requested)과 같은 자리 — main() 끝 — 에서 소비한다.
@@ -411,6 +414,8 @@ class InfiniteClipboard:
 
     def start(self):
         """앱 시작"""
+        with self._stop_lock:
+            self._stopped = False
         self.running = True
 
         # 재시작 전 받을 파일 목록 — 네트워크·IPC 폴러보다 먼저(함정 #51)
@@ -504,35 +509,39 @@ class InfiniteClipboard:
 
     def stop(self):
         """앱 종료"""
-        self.running = False
-        with self._clip_write_lock:
-            self._pending_clip_write = None
-        if self._error_service is not None:
-            self._error_service.stop()
-        if self._error_collector is not None:
-            logging.getLogger().removeHandler(self._error_collector)
-        if hasattr(self.clipboard, 'cleanup'):
-            self.clipboard.cleanup()
-        # v3.0: lazy provider 백엔드 스레드 정리 (규칙 #9 silent)
-        if self.lazy_provider is not None:
-            try:
-                self.lazy_provider.stop()
-            except Exception:
-                pass
-        # 알림 액션 버튼 백엔드 정리 (규칙 #14 silent)
-        if self.actionable_notifier is not None:
-            try:
-                self.actionable_notifier.stop()
-            except Exception:
-                pass
-        # v3.0 S3: 이미지 offer 스냅샷 temp 정리
-        self._cleanup_offer_image()
-        self._close_windows()
-        if self.server:
-            self.server.stop()
-        if self.client:
-            self.client.stop()
-        logger.info("Infinite Clipboard 종료")
+        with self._stop_lock:
+            if self._stopped:
+                return
+            self._stopped = True
+            self.running = False
+            with self._clip_write_lock:
+                self._pending_clip_write = None
+            if self._error_service is not None:
+                self._error_service.stop()
+            if self._error_collector is not None:
+                logging.getLogger().removeHandler(self._error_collector)
+            if hasattr(self.clipboard, 'cleanup'):
+                self.clipboard.cleanup()
+            # v3.0: lazy provider 백엔드 스레드 정리 (규칙 #9 silent)
+            if self.lazy_provider is not None:
+                try:
+                    self.lazy_provider.stop()
+                except Exception:
+                    pass
+            # 알림 액션 버튼 백엔드 정리 (규칙 #14 silent)
+            if self.actionable_notifier is not None:
+                try:
+                    self.actionable_notifier.stop()
+                except Exception:
+                    pass
+            # v3.0 S3: 이미지 offer 스냅샷 temp 정리
+            self._cleanup_offer_image()
+            self._close_windows()
+            if self.server:
+                self.server.stop()
+            if self.client:
+                self.client.stop()
+            logger.info("Infinite Clipboard 종료")
 
     def _close_windows(self):
         """띄운 UI 창 프로세스를 닫는다 — 트레이 «종료»·업데이트·설정 재시작 공통(stop 경유).
@@ -3053,11 +3062,14 @@ class InfiniteClipboard:
         ._launch_window('transfers') 로 위임 — 트레이 메뉴 클릭과 이 자동
         팝업이 겹쳐도 TrayApp 이 가진 중복 spawn 가드(_window_procs)를 그대로
         재사용해 창이 2개 뜨지 않는다. --no-tray 모드는 self.tray 가 None 이라
-        이 자동 팝업이 유일한 트리거이므로(트레이 메뉴 자체가 없음) 중복이
-        애초에 불가능 — 기존 단독 spawn 경로를 그대로 유지한다.
+        window_guard.has_live_window("transfers") 로 재시작 등 기존 창 프로세스
+        유무만 확인한 뒤 단독 spawn 한다.
         """
         if self.tray is not None:
             self.tray._launch_window("transfers")
+            return
+        if window_guard.has_live_window("transfers"):
+            logger.debug("[전송창] transfers 창 프로세스가 이미 살아있어 재실행 생략")
             return
         import subprocess
         try:
@@ -3070,6 +3082,9 @@ class InfiniteClipboard:
                 proc = subprocess.Popen(cmd, start_new_session=True)
                 if self.running:
                     self._fallback_window_procs.append(proc)
+                    pid = getattr(proc, "pid", None)
+                    if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+                        window_guard.write_window_pid("transfers", pid)
                 else:   # 종료 중에 떴다 — 남기지 않는다
                     proc.terminate()
 
@@ -3598,7 +3613,12 @@ def _run_window_only(window_type: str) -> None:
 
     win.after(150, win.focus_force)
     win.protocol("WM_DELETE_WINDOW", lambda: _close_all(win))
-    root.mainloop()
+    # _close_all 의 sys.exit(0) 에서도 PID 파일이 정리되도록 finally 로 감싼다.
+    window_guard.write_window_pid(window_type, os.getpid())
+    try:
+        root.mainloop()
+    finally:
+        window_guard.remove_window_pid(window_type, os.getpid())
 
 
 def _terminate_window_procs(procs, timeout: float = 1.0) -> None:
