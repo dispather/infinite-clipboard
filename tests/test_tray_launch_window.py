@@ -173,3 +173,19 @@ def test_take_window_procs_hands_over_live_windows_and_stops_new_spawns(monkeypa
     tray._launch_window("settings")           # 종료 뒤 새 창 요청은 무시
     time.sleep(0.2)
     assert len(made) == 1
+
+
+def test_launch_window_skips_when_live_pid_file_exists_on_restart(monkeypatch):
+    """재시작 뒤 새 TrayApp(_window_procs 비어 있음)에서도 살아있는 창 PID 파일이 있으면 중복 spawn 금지."""
+    from ui import window_guard
+
+    window_guard.write_window_pid("transfers", os.getpid())
+    calls = []
+    monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kw: calls.append((cmd, kw)))
+
+    restarted_tray = _make_tray()
+    assert restarted_tray._window_procs == {}
+    restarted_tray._launch_window("transfers")
+
+    time.sleep(0.15)
+    assert not calls, "살아있는 window_transfers.pid 가 있는데 subprocess.Popen 이 호출됨"

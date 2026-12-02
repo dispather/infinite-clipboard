@@ -22,6 +22,7 @@ from PIL import Image, ImageDraw
 
 from ui import theme as t
 from ui import tray_status
+from ui import window_guard
 from ui.i18n import t as tr
 
 if TYPE_CHECKING:
@@ -266,7 +267,14 @@ class TrayApp:
         lang = self._lang()
         color, badge = tray_status.icon_state(snap)
         lines = tray_status.status_lines(snap, lang)
-        title = tray_status.tooltip_text(snap, lang)
+        # pystray/_win32.py(_show/_update_title) 는 NOTIFYICONDATAW.szTip = self.title 만
+        # 전달하며 name 을 중복 조합하지 않는다. Windows 11 UIA 버튼 이름의
+        # "Infinite Clipboard Infinite Clipboard — ..." 는 Explorer 가 <AppName> + <szTip> 을
+        # 합쳐 만드는 동작이며 우리 문자열 버그가 아니다(호버 말풍선 앱 식별을 위해 접두 유지).
+        # 대신 Win32 szTip 상한(127자)을 넘겨 잘리지 않도록 fit_tooltip_for_os 만 적용한다.
+        title = tray_status.fit_tooltip_for_os(
+            tray_status.tooltip_text(snap, lang), platform.system(),
+        )
         update_label = tray_status.update_menu_label(snap, lang)
         update_busy = (snap.get("update") or {}).get("phase") == "downloading"
         image = create_icon_image(color, badge)
@@ -350,6 +358,9 @@ class TrayApp:
             if entry is not None and (entry is _SPAWNING or entry.poll() is None):
                 logger.debug(f"[트레이] {window_type} 창이 이미 떠있어(또는 준비 중) 재실행 생략")
                 return
+            if window_guard.has_live_window(window_type):
+                logger.debug(f"[트레이] {window_type} 창 프로세스가 이미 살아있어 재실행 생략")
+                return
             self._window_procs[window_type] = _SPAWNING
 
         if getattr(sys, "frozen", False):
@@ -380,6 +391,10 @@ class TrayApp:
                     self._window_procs[window_type] = proc
             if closing:   # 종료 중에 spawn 이 끝났다 — 남기지 않는다
                 proc.terminate()
+            else:
+                pid = getattr(proc, "pid", None)
+                if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+                    window_guard.write_window_pid(window_type, pid)
 
         threading.Thread(target=_spawn, daemon=True).start()
 

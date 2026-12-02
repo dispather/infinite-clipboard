@@ -150,6 +150,21 @@ def tooltip_text(snap: dict, lang: str) -> str:
     return f"Infinite Clipboard — {head}" if head else "Infinite Clipboard"
 
 
+# Windows NOTIFYICONDATAW.szTip 버퍼는 128 wchar (종단 NUL 제외 127자) 상한
+_WIN_TOOLTIP_MAX_CHARS = 127
+
+
+def fit_tooltip_for_os(text: str, system: str) -> str:
+    """OS 별 트레이 툴팁 길이 제약에 맞게 조정한다.
+
+    Windows 의 NOTIFYICONDATAW.szTip 상한(NUL 제외 127자)을 넘으면 잘리므로
+    127자를 초과할 때만 말줄임표로 절삭하고, 비-Windows 는 원문을 유지한다.
+    """
+    if system == "Windows" and len(text) > _WIN_TOOLTIP_MAX_CHARS:
+        return text[: _WIN_TOOLTIP_MAX_CHARS - 1] + "…"
+    return text
+
+
 def update_menu_label(snap: dict, lang: str) -> Optional[str]:
     """2026-09-29 자동 업데이트: 트레이 «업데이트 설치» 항목 라벨. 새 버전이 없으면 None.
 
