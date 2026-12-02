@@ -20,10 +20,13 @@ import os
 import posixpath
 import re
 import shlex
+import shutil
 import ssl
 import subprocess
 import tempfile
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -32,9 +35,12 @@ from typing import Callable, Iterable, Optional
 logger = logging.getLogger(__name__)
 
 REPO = "dispather/infinite-clipboard"
-# /releases/latest 를 쓰지 않는다 — 수동 publish(draft=false PATCH) 후에도 'Latest' 가
-# 이전 버전에 남은 적이 있다(v3.0.8, 2026-07-10). 목록에서 가장 높은 정식 버전을 직접 고른다.
+# /releases/latest 만 단독으로 쓰지 않는다 — 수동 publish(draft=false PATCH) 후에도 'Latest' 가
+# 이전 버전에 남은 적이 있다(v3.0.8, 2026-07-10). 반대로 /releases?per_page=10 은 GitHub
+# 이벤트 큐 지연으로 방금 올린 릴리스가 누락될 수 있다(v3.0.24). 두 엔드포인트를 병합해
+# 가장 높은 정식 버전을 고른다.
 RELEASES_API = f"https://api.github.com/repos/{REPO}/releases?per_page=10"
+LATEST_RELEASE_API = f"https://api.github.com/repos/{REPO}/releases/latest"
 CHECK_INTERVAL_SECONDS = 24 * 3600
 FIRST_CHECK_DELAY_SECONDS = 30
 
@@ -314,8 +320,8 @@ def _api_request(url: str, accept: str = "application/vnd.github+json") -> urlli
     })
 
 
-def fetch_releases(url: str = RELEASES_API, timeout: float = 10) -> list:
-    """GitHub 릴리스 목록 JSON. 실패는 UpdateError(network|rate_limited|bad_response)."""
+def _fetch_json(url: str, timeout: float):
+    """URL 에서 JSON 응답을 읽는다. 실패는 UpdateError(network|rate_limited|bad_response)."""
     try:
         with urllib.request.urlopen(_api_request(url), timeout=timeout,
                                     context=_ssl_context()) as resp:
@@ -327,12 +333,69 @@ def fetch_releases(url: str = RELEASES_API, timeout: float = 10) -> list:
     except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
         raise UpdateError("network", str(e)) from e
     try:
-        data = json.loads(body)
+        return json.loads(body)
     except ValueError as e:
         raise UpdateError("bad_response", "JSON 아님") from e
-    if not isinstance(data, list):
-        raise UpdateError("bad_response", "목록 아님")
-    return data
+
+
+def _derive_latest_url(url: str) -> Optional[str]:
+    """'/releases' 목록 URL 에서 쿼리를 떼고 '/releases/latest' 보조 URL 을 유도한다."""
+    parts = urllib.parse.urlsplit(url)
+    path = parts.path.rstrip("/")
+    if not path.endswith("/releases"):
+        return None
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, path + "/latest", "", ""))
+
+
+def fetch_releases(url: str = RELEASES_API, timeout: float = 10,
+                   latest_url: Optional[str] = None) -> list:
+    """GitHub 릴리스 목록 JSON(+ /releases/latest 보조 병합). 실패는 UpdateError."""
+    resolved_latest = _derive_latest_url(url) if latest_url is None else (latest_url or None)
+
+    primary_list: Optional[list] = None
+    primary_err: Optional[UpdateError] = None
+    try:
+        data = _fetch_json(url, timeout)
+        if not isinstance(data, list):
+            raise UpdateError("bad_response", "목록 아님")
+        primary_list = data
+    except UpdateError as e:
+        primary_err = e
+
+    latest_rel: Optional[dict] = None
+    latest_err: Optional[UpdateError] = None
+    if resolved_latest:
+        try:
+            data = _fetch_json(resolved_latest, timeout)
+            if not isinstance(data, dict):
+                raise UpdateError("bad_response", "객체 아님")
+            latest_rel = data
+        except UpdateError as e:
+            latest_err = e
+
+    if primary_err is not None:
+        if latest_rel is not None:
+            logger.warning(f"[업데이트] 릴리스 목록 조회 실패({primary_err}) — /releases/latest 로 폴백")
+            return [latest_rel]
+        raise primary_err
+
+    assert primary_list is not None
+    if latest_err is not None:
+        logger.debug(f"[업데이트] /releases/latest 보조 조회 실패(무시): {latest_err}")
+        return primary_list
+
+    if latest_rel is not None:
+        seen_ids = {r.get("id") for r in primary_list
+                    if isinstance(r, dict) and r.get("id") is not None}
+        seen_tags = {r.get("tag_name") for r in primary_list
+                     if isinstance(r, dict) and isinstance(r.get("tag_name"), str)}
+        lid = latest_rel.get("id")
+        ltag = latest_rel.get("tag_name")
+        dup_id = lid is not None and lid in seen_ids
+        dup_tag = isinstance(ltag, str) and ltag in seen_tags
+        if not dup_id and not dup_tag:
+            return [*primary_list, latest_rel]
+    return primary_list
 
 
 def download_verified(info: UpdateInfo, dest_dir, progress: Optional[Callable[[int, int], None]] = None,
@@ -412,12 +475,27 @@ def _ps_quote(value) -> str:
     return "'" + str(value).replace("'", "''") + "'"
 
 
-def _linux_helper(pid: int, pkg: Path, app: str, log: Path) -> str:
+def _sh_cleanup_trap(helper_path: Optional[Path]) -> str:
+    """helper 스크립트 자기 자신과 비어 있는 부모 workdir 만 종료 시 제거하는 trap 블록."""
+    if helper_path is None:
+        return ""
     q = shlex.quote
+    hp = Path(helper_path)
+    return (
+        f"H={q(str(hp))}\n"
+        f"WD={q(str(hp.parent))}\n"
+        "trap 'rm -f \"$H\"; rmdir \"$WD\" 2>/dev/null || true' EXIT\n"
+    )
+
+
+def _linux_helper(pid: int, pkg: Path, app: str, log: Path,
+                  helper_path: Optional[Path] = None) -> str:
+    q = shlex.quote
+    trap = _sh_cleanup_trap(helper_path)
     return f"""#!/bin/sh
 # Infinite Clipboard 업데이트 helper (Linux) — core/updater.py 가 생성
 exec >>{q(str(log))} 2>&1
-echo "[update-helper] $(date '+%F %T') start pid={pid}"
+{trap}echo "[update-helper] $(date '+%F %T') start pid={pid}"
 i=0
 while kill -0 {pid} 2>/dev/null && [ "$i" -lt {_PID_WAIT_TICKS} ]; do sleep 0.3; i=$((i+1)); done
 if pkexec pacman -U --noconfirm {q(str(pkg))}; then
@@ -431,13 +509,15 @@ echo "[update-helper] relaunched"
 """
 
 
-def _mac_helper(pid: int, target: Path, log: Path) -> str:
+def _mac_helper(pid: int, target: Path, log: Path,
+                helper_path: Optional[Path] = None) -> str:
     q = shlex.quote
     t = str(target)
+    trap = _sh_cleanup_trap(helper_path)
     return f"""#!/bin/sh
 # Infinite Clipboard 업데이트 helper (macOS) — core/updater.py 가 생성
 exec >>{q(str(log))} 2>&1
-T={q(t)}
+{trap}T={q(t)}
 B={q(target.name)}
 N={q(t + ".new")}
 O={q(t + ".old")}
@@ -454,20 +534,39 @@ else
   rm -rf "$N"
 fi
 xattr -dr com.apple.quarantine "$T" 2>/dev/null
+# 새 메인 PID 판정: '/<번들 이름>/Contents/MacOS/' 앞부분이 '/' 로 시작하고
+# 인자(' -')나 따옴표('"')가 없는 실제 번들 실행 파일만 후보로 삼는다(--window 제외).
+# 셸(-c ".../Contents/MacOS/...")이나 grep 은 prefix 검사에서 걸러지고,
+# open -n 직전 BEFORE 에 이미 있던 PID 도 제외한다(LANG=C 비 ASCII 경로도 prefix 매칭).
+_ic_pids() {{
+  ps -axww -o pid=,command= | while read -r p c; do
+    [ "$p" = "$$" ] && continue
+    case "$c" in
+      *"/$B/Contents/MacOS/"*--window*) continue ;;
+      *"/$B/Contents/MacOS/"*)
+        pfx=${{c%%"/$B/Contents/MacOS/"*}}
+        case "$pfx" in
+          /*)
+            case "$pfx" in *" -"*|*"\\""*) continue ;; esac
+            echo "$p"
+            ;;
+        esac
+        ;;
+    esac
+  done
+}}
+BEFORE=" $(_ic_pids | tr '\\n' ' ') "
 # -n: 같은 번들 ID 의 프로세스(앱 종료 뒤 남은 옛 창)가 있어도 새 인스턴스를 띄운다 — 없으면
 # open 이 그 창을 앞으로 가져오기만 하고 앱은 안 뜬다(2026-10-01 mac 실기)
 open -n "$T"
 i=0
 while [ "$i" -lt {_RELAUNCH_WAIT_TICKS} ]; do
-  # 새 메인 = 번들 실행 파일이면서 --window(창 프로세스)가 아닌 것. 전체 경로가 아니라
-  # «/<번들 이름>/Contents/MacOS/» 로 찾는다 — UTF-8 로케일이 없으면(GUI 앱 env, 함정 #14)
-  # ps 가 경로의 비 ASCII 를 '?' 로 바꿔 전체 경로 비교가 실패한다(LANG=C 테스트로 실측)
-  if ps -axww -o command= | {{ while IFS= read -r c; do
-      case "$c" in *"/$B/Contents/MacOS/"*--window*) ;; *"/$B/Contents/MacOS/"*) exit 0 ;; esac
-    done; exit 1; }}; then
-    echo "[update-helper] relaunched"
-    exit 0
-  fi
+  for p in $(_ic_pids); do
+    case "$BEFORE" in
+      *" $p "*) ;;
+      *) echo "[update-helper] relaunched"; exit 0 ;;
+    esac
+  done
   sleep 0.5; i=$((i+1))
 done
 echo "[update-helper] relaunch not confirmed"
@@ -491,7 +590,37 @@ try {{
 Remove-Item -LiteralPath {_ps_quote(setup)} -ErrorAction SilentlyContinue
 Start-Process -FilePath {_ps_quote(app)}
 Log "relaunched"
+$wd = Split-Path -Parent $PSCommandPath
+Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
+if ($wd -and -not (Get-ChildItem -LiteralPath $wd -Force -ErrorAction SilentlyContinue)) {{
+  Remove-Item -LiteralPath $wd -Force -ErrorAction SilentlyContinue
+}}
 """
+
+
+def cleanup_stale_workdirs(temp_dir=None, max_age_seconds: float = 3600) -> int:
+    """이전 실행에서 남은 오래된 ic_update_* 임시 폴더를 정리한다. 삭제한 개수 반환."""
+    root = Path(temp_dir) if temp_dir is not None else Path(tempfile.gettempdir())
+    now = time.time()
+    removed = 0
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return 0
+    for entry in entries:
+        if not entry.name.startswith("ic_update_"):
+            continue
+        try:
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            age = now - entry.stat().st_mtime
+        except OSError:
+            continue
+        if age >= max_age_seconds:
+            shutil.rmtree(entry, ignore_errors=True)
+            if not entry.exists():
+                removed += 1
+    return removed
 
 
 def post_exit_command(system: str, mode: str, pid: int, asset_path, *, executable: str,
@@ -503,7 +632,14 @@ def post_exit_command(system: str, mode: str, pid: int, asset_path, *, executabl
     """
     if mode not in ("silent", "interactive"):
         raise ValueError(f"설치 명령을 만들 수 없는 모드: {mode}")
-    workdir = Path(workdir) if workdir else Path(tempfile.mkdtemp(prefix="ic_update_"))
+    if workdir:
+        workdir = Path(workdir)
+    else:
+        try:
+            cleanup_stale_workdirs()
+        except Exception:
+            pass
+        workdir = Path(tempfile.mkdtemp(prefix="ic_update_"))
     log_path = Path(log_path)
     asset_path = Path(asset_path)
 
@@ -515,16 +651,16 @@ def post_exit_command(system: str, mode: str, pid: int, asset_path, *, executabl
         return ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
                 "-WindowStyle", "Hidden", "-File", str(helper)]
 
+    helper = workdir / "ic-update-helper.sh"
     if system == "Linux":
-        body = _linux_helper(pid, asset_path, executable, log_path)
+        body = _linux_helper(pid, asset_path, executable, log_path, helper_path=helper)
     elif system == "Darwin":
         bundle = app_bundle_path(executable)
         if bundle is None:
             raise UpdateError("prepare", f".app 번들 밖에서 실행 중: {executable}")
-        body = _mac_helper(pid, bundle, log_path)
+        body = _mac_helper(pid, bundle, log_path, helper_path=helper)
     else:
         raise UpdateError("prepare", f"지원하지 않는 OS: {system}")
-    helper = workdir / "ic-update-helper.sh"
     helper.write_text(body, encoding="utf-8")
     return ["/bin/sh", str(helper)]
 
@@ -547,10 +683,13 @@ def prepare_mac_bundle(dmg, target_app, run=subprocess.run) -> Path:
     r = _run(["hdiutil", "attach", "-nobrowse", "-readonly", "-noautoopen",
               "-mountpoint", mount, str(dmg)])
     if r.returncode != 0:
+        try:
+            os.rmdir(mount)
+        except OSError:
+            pass
         raise UpdateError("prepare", f"hdiutil attach 실패: {r.stderr.strip()}")
     try:
         if new_app.exists():
-            import shutil
             shutil.rmtree(new_app, ignore_errors=True)
         # macOS 전용 경로 — os.path.join 은 테스트가 도는 Windows CI 에서 역슬래시를 붙인다
         r = _run(["ditto", posixpath.join(mount, MAC_APP_NAME), str(new_app)])
@@ -558,6 +697,10 @@ def prepare_mac_bundle(dmg, target_app, run=subprocess.run) -> Path:
             raise UpdateError("prepare", f"ditto 실패: {r.stderr.strip()}")
     finally:
         _run(["hdiutil", "detach", mount, "-force"])
+        try:
+            os.rmdir(mount)
+        except OSError:
+            pass
     return new_app
 
 

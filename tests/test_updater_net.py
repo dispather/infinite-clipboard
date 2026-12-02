@@ -103,6 +103,119 @@ def test_fetch_releases_connection_refused_is_network():
     assert e.value.reason == "network"
 
 
+def _rel_dict(tag, rel_id=None, asset_name=None):
+    ver = tag.lstrip("v")
+    name = asset_name or f"infinite-clipboard-{ver}-1-x86_64.pkg.tar.zst"
+    d = {
+        "tag_name": tag,
+        "draft": False,
+        "prerelease": False,
+        "html_url": f"https://example.invalid/{tag}",
+        "assets": [{"name": name, "size": 10, "digest": "sha256:" + "ab" * 32,
+                    "browser_download_url": f"https://example.invalid/{name}"}],
+    }
+    if rel_id is not None:
+        d["id"] = rel_id
+    return d
+
+
+def test_derive_latest_url():
+    assert updater._derive_latest_url(updater.RELEASES_API) == updater.LATEST_RELEASE_API
+    assert updater._derive_latest_url("http://127.0.0.1:9000/releases?per_page=10") == \
+        "http://127.0.0.1:9000/releases/latest"
+    assert updater._derive_latest_url("http://127.0.0.1:9000/releases/") == \
+        "http://127.0.0.1:9000/releases/latest"
+    assert updater._derive_latest_url("http://127.0.0.1:9000/other") is None
+
+
+def test_fetch_releases_merges_latest_and_picks_newer():
+    old_rel = _rel_dict("v3.0.23", rel_id=101)
+    new_rel = _rel_dict("v3.0.24", rel_id=102)
+    routes = {
+        "/releases?per_page=10": (200, json.dumps([old_rel]).encode(), None, None),
+        "/releases/latest": (200, json.dumps(new_rel).encode(), None, None),
+    }
+    with serve_fixture(routes) as base:
+        rels = updater.fetch_releases(base + "/releases?per_page=10")
+    assert [r["tag_name"] for r in rels] == ["v3.0.23", "v3.0.24"]
+    info = updater.pick_update(rels, "3.0.23", "Linux", "x86_64")
+    assert info is not None and info.version == "3.0.24"
+
+
+@pytest.mark.parametrize("primary_rel,latest_rel", [
+    (_rel_dict("v3.0.24", rel_id=101), _rel_dict("v3.0.24", rel_id=999)),   # 같은 tag_name
+    (_rel_dict("v3.0.24", rel_id=101), _rel_dict("v3.0.24-edited", rel_id=101)),   # 같은 id
+])
+def test_fetch_releases_deduplicates_by_tag_or_id(primary_rel, latest_rel):
+    routes = {
+        "/releases": (200, json.dumps([primary_rel]).encode(), None, None),
+        "/releases/latest": (200, json.dumps(latest_rel).encode(), None, None),
+    }
+    with serve_fixture(routes) as base:
+        rels = updater.fetch_releases(base + "/releases")
+    assert len(rels) == 1
+    assert rels[0] == primary_rel
+
+
+def test_fetch_releases_falls_back_to_latest_on_primary_http_error():
+    new_rel = _rel_dict("v3.0.24", rel_id=102)
+    routes = {
+        "/releases": (500, b"boom", None, None),
+        "/releases/latest": (200, json.dumps(new_rel).encode(), None, None),
+    }
+    with serve_fixture(routes) as base:
+        rels = updater.fetch_releases(base + "/releases")
+    assert rels == [new_rel]
+
+
+def test_fetch_releases_falls_back_to_latest_on_primary_network_error():
+    import socket
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    dead_port = s.getsockname()[1]
+    s.close()
+    new_rel = _rel_dict("v3.0.24", rel_id=102)
+    with serve_fixture({"/releases/latest": (200, json.dumps(new_rel).encode(), None, None)}) as base:
+        rels = updater.fetch_releases(f"http://127.0.0.1:{dead_port}/releases",
+                                      timeout=2, latest_url=base + "/releases/latest")
+    assert rels == [new_rel]
+
+
+@pytest.mark.parametrize("latest_status", [404, 500])
+def test_fetch_releases_ignores_latest_failure_when_primary_ok(latest_status):
+    old_rel = _rel_dict("v3.0.23", rel_id=101)
+    routes = {
+        "/releases": (200, json.dumps([old_rel]).encode(), None, None),
+        "/releases/latest": (latest_status, b"err", None, None),
+    }
+    with serve_fixture(routes) as base:
+        rels = updater.fetch_releases(base + "/releases")
+    assert rels == [old_rel]
+
+
+def test_fetch_releases_both_fail_preserves_primary_error():
+    routes = {
+        "/releases": (403, b'{"message":"rate limit"}', None, None),
+        "/releases/latest": (500, b"oops", None, None),
+    }
+    with serve_fixture(routes) as base:
+        with pytest.raises(UpdateError) as e:
+            updater.fetch_releases(base + "/releases")
+    assert e.value.reason == "rate_limited"
+
+
+def test_fetch_releases_empty_latest_url_skips_latest():
+    old_rel = _rel_dict("v3.0.23", rel_id=101)
+    new_rel = _rel_dict("v3.0.24", rel_id=102)
+    routes = {
+        "/releases": (200, json.dumps([old_rel]).encode(), None, None),
+        "/releases/latest": (200, json.dumps(new_rel).encode(), None, None),
+    }
+    with serve_fixture(routes) as base:
+        rels = updater.fetch_releases(base + "/releases", latest_url="")
+    assert rels == [old_rel]
+
+
 # ── download_verified ────────────────────────────────────────────
 
 
