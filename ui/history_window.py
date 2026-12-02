@@ -65,6 +65,25 @@ _FILES_COUNT_KO_RE = re.compile(r"^\[파일 (\d+)개\]$")
 _FILES_COUNT_EN_RE = re.compile(r"^\[(\d+) files?\]$")
 
 
+def _extract_file_names(entry: dict) -> list:
+    """이력 files 항목에서 파일/폴더 basename 목록을 추출한다."""
+    raw = entry.get("file_names")
+    if not isinstance(raw, list):
+        content = entry.get("content")
+        raw = content if isinstance(content, list) else []
+    names = []
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        cleaned = item.rstrip("/\\")
+        if not cleaned:
+            continue
+        base = cleaned.replace("\\", "/").rsplit("/", 1)[-1]
+        if base:
+            names.append(base)
+    return names
+
+
 def _extract_file_count(entry: dict) -> Optional[int]:
     """이력 files 항목에서 파일 개수를 추출 (file_count 메타데이터 또는 기존 preview)."""
     fc = entry.get("file_count")
@@ -95,7 +114,14 @@ def _prepare_preview(entry: dict, lang: str = "ko") -> str:
     if content_type == "image":
         return tr("[이미지]", lang)
     if content_type == "files":
+        names = _extract_file_names(entry)
         count = _extract_file_count(entry)
+        if names:
+            first = names[0]
+            total = count if (count is not None and count >= len(names)) else len(names)
+            if total <= 1:
+                return first
+            return f"{first} {tr('외 {n}개', lang).format(n=total - 1)}"
         if count is not None:
             return tr("[파일 {n}개]", lang).format(n=count)
         return tr("[파일]", lang)

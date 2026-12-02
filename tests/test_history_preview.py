@@ -25,3 +25,33 @@ def test_multiline_text_still_marked_truncated():
 def test_short_text_unchanged():
     entry = {"type": "text", "content": "hello", "preview": "hello"}
     assert _prepare_preview(entry) == "hello"
+
+
+def test_files_entry_with_single_filename():
+    entry = {
+        "type": "files",
+        "content": "[files]",
+        "preview": "report.pdf",
+        "file_count": 1,
+        "file_names": ["report.pdf"],
+    }
+    assert _prepare_preview(entry, "ko") == "report.pdf"
+    assert _prepare_preview(entry, "en") == "report.pdf"
+
+
+def test_files_entry_with_multiple_and_capped_filenames():
+    entry = {
+        "type": "files",
+        "content": "[files]",
+        "preview": "f0.txt 외 6개",
+        "file_count": 7,
+        "file_names": ["f0.txt", "f1.txt", "f2.txt", "f3.txt", "f4.txt"],
+    }
+    assert _prepare_preview(entry, "ko") == "f0.txt 외 6개"
+    assert _prepare_preview(entry, "en") == "f0.txt +6 more"
+
+
+def test_legacy_files_entry_without_file_names_falls_back():
+    entry = {"type": "files", "content": "[files]", "preview": "[파일 1개]"}
+    assert _prepare_preview(entry, "ko") == "[파일 1개]"
+    assert _prepare_preview(entry, "en") == "[1 files]"

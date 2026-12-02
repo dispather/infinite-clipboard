@@ -18,6 +18,7 @@ import tempfile
 import uuid
 import json  # v3.0 S4: 모듈 레벨 (watch 폴링 스레드들이 사용 — 함수별 로컬 import 통일)
 from pathlib import Path
+from typing import Optional
 
 # Linux(특히 KDE Plasma Wayland)에서 pystray가 Xorg 백엔드를 선택하면
 # StatusNotifierItem과 통합되지 않아 메뉴가 동작하지 않는다.
@@ -1278,7 +1279,7 @@ class InfiniteClipboard:
             # _pending_clip_write 등록 이후에 히스토리 저장 — 저장 중 모니터가 옛 클립보드를 역발신하지 않게
             self._add_to_history(content_type, content)
 
-    def _add_to_history(self, content_type, content):
+    def _add_to_history(self, content_type, content, offer_id: Optional[str] = None):
         """클립보드 이력에 추가 + 파일에 저장.
 
         v2.2 R1: history_privacy_mode 가 ON 이고 텍스트가 민감 패턴
@@ -1309,6 +1310,11 @@ class InfiniteClipboard:
         }
         if content_type == "files" and isinstance(content, list):
             entry["file_count"] = len(content)
+            file_names = self._extract_file_names(content, limit=5)
+            if file_names:
+                entry["file_names"] = file_names
+        if offer_id:
+            entry["offer_id"] = offer_id
         # H2: 로컬 모니터 스레드(_monitor_clipboard)와 네트워크 수신 스레드가
         # 동시에 호출할 수 있어 mutate+trim+저장을 한 크리티컬 섹션으로 묶는다.
         # 안 그러면 두 insert 사이에 length 체크가 끼어들어 trim 이 틀어지거나,
@@ -1322,6 +1328,13 @@ class InfiniteClipboard:
                 self.clipboard_history = [
                     e for e in self.clipboard_history
                     if not (e.get("type") == "text" and e.get("content") == content)
+                ]
+            elif offer_id:
+                # 같은 원격 offer 를 lazy-paste 와 받기 버튼 등으로 다시 수신해도
+                # 중복 항목을 쌓지 않고 최신 수신 시점으로 맨 위로 올린다.
+                self.clipboard_history = [
+                    e for e in self.clipboard_history
+                    if e.get("offer_id") != offer_id
                 ]
             self.clipboard_history.insert(0, entry)
             if len(self.clipboard_history) > self.config.clipboard_history_size:
@@ -1389,6 +1402,25 @@ class InfiniteClipboard:
         return str(_get_config_dir() / "clipboard_history.json")
 
     @staticmethod
+    def _extract_file_names(paths, limit: Optional[int] = None) -> list:
+        """경로 목록에서 OS 무관 파일/폴더 basename 목록을 추출한다."""
+        if not isinstance(paths, list):
+            return []
+        names = []
+        for p in paths:
+            if not isinstance(p, str):
+                continue
+            cleaned = p.rstrip("/\\")
+            if not cleaned:
+                continue
+            base = cleaned.replace("\\", "/").rsplit("/", 1)[-1]
+            if base:
+                names.append(base)
+                if limit is not None and len(names) >= limit:
+                    break
+        return names
+
+    @staticmethod
     def _make_preview(content_type, content, lang: str = "ko"):
         """이력 미리보기 텍스트 생성"""
         if content_type == "text":
@@ -1397,9 +1429,23 @@ class InfiniteClipboard:
             return t("[이미지]", lang)
         elif content_type == "files":
             if isinstance(content, list):
+                names = InfiniteClipboard._extract_file_names(content, limit=1)
+                if names:
+                    if len(content) <= 1:
+                        return names[0]
+                    return f"{names[0]} {t('외 {n}개', lang).format(n=len(content) - 1)}"
                 return t("[파일 {n}개]", lang).format(n=len(content))
             return t("[파일]", lang)
         return t("[알 수 없음]", lang)
+
+    def _record_fetched_to_history(self, offer_id: str, fetched) -> None:
+        """원격 lazy-paste / 받기 완료 시 수신된 파일·이미지를 이력에 기록한다."""
+        if not isinstance(fetched, FetchedContent):
+            return
+        if fetched.kind == KIND_IMAGE:
+            self._add_to_history("image", fetched.data, offer_id=offer_id)
+        elif fetched.kind == KIND_FILE and fetched.paths:
+            self._add_to_history("files", list(fetched.paths), offer_id=offer_id)
 
     # ── 파일 전송 처리 ────────────────────────────────────────────────
 
@@ -2097,7 +2143,7 @@ class InfiniteClipboard:
                     )
                     raise _GracePeek(offer_id)
         try:
-            return self._fetch_offer(offer_id)
+            fetched = self._fetch_offer(offer_id)
         except _GracePeek:
             raise  # 가드 — 알림 없이 provider 가 빈 결과 처리
         except Exception:
@@ -2109,6 +2155,8 @@ class InfiniteClipboard:
                 t("{name} — 원본에서 받을 수 없음 (클립보드 유지)", self._lang).format(name=name),
             )
             raise
+        self._record_fetched_to_history(offer_id, fetched)
+        return fetched
 
     @staticmethod
     def _offer_display_name(offer, lang: str = "ko") -> str:
@@ -2456,6 +2504,7 @@ class InfiniteClipboard:
 
         self._clear_receivable(offer_id)
         self._annotate_completed_transfer(offer_id, path=dest_dir, via_receive_button=True)
+        self._record_fetched_to_history(offer_id, fetched)
         self._notify(
             t("받기 완료", self._lang),
             t("{name} — {saved}개 → {dest_dir}", self._lang).format(
