@@ -1115,6 +1115,10 @@ class InfiniteClipboard:
             while self.running:
                 with self._clip_write_lock:
                     task = self._pending_clip_write
+                    apply_lock = getattr(self, "_clip_apply_lock", None)
+                    if apply_lock is None:
+                        apply_lock = threading.Lock()
+                        self._clip_apply_lock = apply_lock
                 if task is None:
                     return
                 if time.monotonic() > task["deadline"]:
@@ -1128,9 +1132,27 @@ class InfiniteClipboard:
                         f"{task['content_type']}"
                     )
                     return
-                ok = self.clipboard.set_clipboard_content(
-                    task["content_type"], task["content"]
-                )
+                superseded = False
+                ok = False
+                with apply_lock:
+                    # 쓰기 직전 최신 seq 인지 재확인 — 더 새 수신이 있으면 옛 텍스트 덮어쓰기 차단
+                    with self._clip_write_lock:
+                        if (self._clip_write_seq != task["seq"]
+                                or self._pending_clip_write is None
+                                or self._pending_clip_write["seq"] != task["seq"]):
+                            superseded = True
+                    if not superseded:
+                        if self.lazy_provider is not None:
+                            try:
+                                if self.lazy_provider.owns_clipboard():
+                                    self.lazy_provider.clear()
+                            except Exception as e:
+                                logger.debug(f"lazy_provider 정리 중 무시된 오류: {e}")
+                        ok = self.clipboard.set_clipboard_content(
+                            task["content_type"], task["content"]
+                        )
+                if superseded:
+                    continue
                 if ok:
                     with self._clip_write_lock:
                         if (self._pending_clip_write is not None
@@ -1215,26 +1237,46 @@ class InfiniteClipboard:
                 self._clip_write_seq += 1
                 seq = self._clip_write_seq
                 self._pending_clip_write = None
-            ok = self.clipboard.set_clipboard_content(content_type, content)
-            self._add_to_history(content_type, content)
-            if not ok and self.running:
-                logger.info(
-                    f"[클립보드] 수신 즉시 적용 보류 — 백그라운드 재시도 시작 ({content_type})"
-                )
+                apply_lock = getattr(self, "_clip_apply_lock", None)
+                if apply_lock is None:
+                    apply_lock = threading.Lock()
+                    self._clip_apply_lock = apply_lock
+
+            with apply_lock:
                 with self._clip_write_lock:
-                    self._pending_clip_write = {
-                        "seq": seq,
-                        "content_type": content_type,
-                        "content": content,
-                        "deadline": time.monotonic() + CLIP_WRITE_RETRY_WINDOW_SECONDS,
-                    }
-                    if not self._clip_retry_worker_alive:
-                        self._clip_retry_worker_alive = True
-                        threading.Thread(
-                            target=self._retry_clipboard_write_loop,
-                            daemon=True,
-                            name="ic-clip-write-retry",
-                        ).start()
+                    superseded = self._clip_write_seq != seq
+                if not superseded:
+                    # 원격 텍스트 반영 전 기존 lazy file/image 클립보드 소유권 해제
+                    if self.lazy_provider is not None:
+                        try:
+                            if self.lazy_provider.owns_clipboard():
+                                self.lazy_provider.clear()
+                        except Exception as e:
+                            logger.debug(f"lazy_provider 정리 중 무시된 오류: {e}")
+
+                    ok = self.clipboard.set_clipboard_content(content_type, content)
+                    if not ok and self.running:
+                        with self._clip_write_lock:
+                            if self._clip_write_seq == seq:
+                                logger.info(
+                                    f"[클립보드] 수신 즉시 적용 보류 — 백그라운드 재시도 시작 ({content_type})"
+                                )
+                                self._pending_clip_write = {
+                                    "seq": seq,
+                                    "content_type": content_type,
+                                    "content": content,
+                                    "deadline": time.monotonic() + CLIP_WRITE_RETRY_WINDOW_SECONDS,
+                                }
+                                if not self._clip_retry_worker_alive:
+                                    self._clip_retry_worker_alive = True
+                                    threading.Thread(
+                                        target=self._retry_clipboard_write_loop,
+                                        daemon=True,
+                                        name="ic-clip-write-retry",
+                                    ).start()
+
+            # _pending_clip_write 등록 이후에 히스토리 저장 — 저장 중 모니터가 옛 클립보드를 역발신하지 않게
+            self._add_to_history(content_type, content)
 
     def _add_to_history(self, content_type, content):
         """클립보드 이력에 추가 + 파일에 저장.

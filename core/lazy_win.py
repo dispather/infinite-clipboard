@@ -139,6 +139,7 @@ class WindowsLazyProvider(LazyClipboardProvider):
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._in_user_paste_render: bool = False
+        self._in_register: bool = False
 
     # ── LazyClipboardProvider 인터페이스 ──────────────────────────────
 
@@ -271,12 +272,34 @@ class WindowsLazyProvider(LazyClipboardProvider):
             # 소유권 상실(다른 앱 복사 / 우리 EmptyClipboard) → offer 비활성
             with self._lock:
                 self._offer = None
+                self._fetch_cb = None
                 self._cache = None
             return 0
         if msg == win32con.WM_DESTROY:
             win32gui.PostQuitMessage(0)
             return 0
         return win32gui.DefWindowProc(hwnd, msg, wparam, lparam)
+
+    def _acquire_clipboard_lock_pumping(self, timeout: float = 2.0) -> bool:
+        """Win32 메시지를 펌핑하며 WINDOWS_CLIPBOARD_LOCK 을 비블로킹으로 획득한다.
+
+        다른 스레드(예: 네트워크 스레드의 WindowsClipboard.set_content)가 이미
+        WINDOWS_CLIPBOARD_LOCK 을 쥔 채 EmptyClipboard() 를 부르면, Windows 는 현재
+        클립보드 소유 창(이 스레드)으로 WM_DESTROYCLIPBOARD 를 동기 송신하고 응답을
+        기다린다. 이 스레드가 blocking acquire() 로 잠들면 AB-BA 교착이 발생하므로,
+        대기 중에 대기 메시지를 펌핑해 WM_DESTROYCLIPBOARD 를 즉시 처리한다.
+        """
+        deadline = time.monotonic() + timeout
+        while True:
+            if WINDOWS_CLIPBOARD_LOCK.acquire(blocking=False):
+                return True
+            try:
+                win32gui.PumpWaitingMessages()
+            except Exception:
+                pass
+            if self._stop.is_set() or time.monotonic() >= deadline:
+                return False
+            time.sleep(0.005)
 
     def _open_clipboard_retry(self, retries: int = 8, delay: float = 0.1) -> None:
         """OpenClipboard 를 재시도로 감싼다 (실패 시 마지막 예외 re-raise).
@@ -295,45 +318,63 @@ class WindowsLazyProvider(LazyClipboardProvider):
             except Exception as e:
                 last = e
                 if i < retries - 1:
+                    try:
+                        win32gui.PumpWaitingMessages()
+                    except Exception:
+                        pass
                     time.sleep(delay)
         raise last if last is not None else OSError("OpenClipboard 실패")
 
     def _drain_pending(self) -> None:
         """register_offer 커맨드 처리: 지연 포맷 등록 (메시지 스레드 = 클립보드 소유자)."""
-        with self._lock:
-            call = self._pending
-            self._pending = None
-        if call is not None:
-            call.run()  # 취소된 호출(대기자가 포기)은 건너뜀
+        if self._in_register:
+            # 락 대기 중 메시지 펌핑으로 _WM_APP_DRAIN 이 재진입하면 아래 루프에서 순차 처리
+            return
+        self._in_register = True
+        try:
+            while True:
+                with self._lock:
+                    call = self._pending
+                    self._pending = None
+                if call is None:
+                    break
+                call.run()  # 취소된 호출(대기자가 포기)은 건너뜀
+        finally:
+            self._in_register = False
 
     def _do_register(self, offer: dict, cb: FetchCallback) -> bool:
         """지연 포맷 등록 (메시지 스레드 = 클립보드 소유자에서만)."""
         if not self._hwnd:
             return False  # 창 생성 실패(_fail_pending) — 클립보드 소유 불가
+        # blocking acquire 대신 메시지 펌핑 대기로 EmptyClipboard → WM_DESTROYCLIPBOARD AB-BA 교착 방지
+        if not self._acquire_clipboard_lock_pumping(timeout=2.0):
+            logger.warning("Windows lazy: 클립보드 락 대기 초과 — fallback")
+            return False
         try:
             # 모니터와의 내부 경합 직렬화 — 락을 쥔 채 재시도로 OpenClipboard.
-            with WINDOWS_CLIPBOARD_LOCK:
-                self._open_clipboard_retry()  # 전 재시도 실패 시 예외 → 아래 except → fallback
-                try:
-                    win32clipboard.EmptyClipboard()  # WM_DESTROYCLIPBOARD(옛 offer) 동기 발생
-                    # EmptyClipboard 이후 새 offer 설정 (옛 WM_DESTROYCLIPBOARD 가 새 offer 안 지우게)
-                    with self._lock:
-                        self._offer = offer
-                        self._fetch_cb = cb
-                        self._cache = None
-                    for fmt in self._formats_for_kind(offer.get("kind")):
-                        _u32.SetClipboardData(fmt, None)  # 지연 등록 (NULL = 정상)
-                    if offer.get("kind") == KIND_FILE:
-                        # 즉시 작은 포맷: copy 의도 (Explorer move/copy 결정)
-                        _u32.SetClipboardData(
-                            _FMT_DROPEFFECT, _hglobal(struct.pack("<I", _DROPEFFECT_COPY)),
-                        )
-                finally:
-                    win32clipboard.CloseClipboard()
+            self._open_clipboard_retry()  # 전 재시도 실패 시 예외 → 아래 except → fallback
+            try:
+                win32clipboard.EmptyClipboard()  # WM_DESTROYCLIPBOARD(옛 offer) 동기 발생
+                # EmptyClipboard 이후 새 offer 설정 (옛 WM_DESTROYCLIPBOARD 가 새 offer 안 지우게)
+                with self._lock:
+                    self._offer = offer
+                    self._fetch_cb = cb
+                    self._cache = None
+                for fmt in self._formats_for_kind(offer.get("kind")):
+                    _u32.SetClipboardData(fmt, None)  # 지연 등록 (NULL = 정상)
+                if offer.get("kind") == KIND_FILE:
+                    # 즉시 작은 포맷: copy 의도 (Explorer move/copy 결정)
+                    _u32.SetClipboardData(
+                        _FMT_DROPEFFECT, _hglobal(struct.pack("<I", _DROPEFFECT_COPY)),
+                    )
+            finally:
+                win32clipboard.CloseClipboard()
             return True
         except Exception as e:
             logger.warning(f"Windows lazy: 지연 등록 실패: {e}")
             return False
+        finally:
+            WINDOWS_CLIPBOARD_LOCK.release()
 
     def _formats_for_kind(self, kind: str) -> list:
         if kind == KIND_IMAGE:
