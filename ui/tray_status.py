@@ -74,7 +74,7 @@ def received_badge_active(snap: dict, now: Optional[float] = None) -> bool:
 
 
 def icon_state(snap: dict, now: Optional[float] = None) -> Tuple[str, Optional[str]]:
-    """(색, 배지). 색은 연결 상태만, 배지는 활동("busy" 전송 중 / "new" 방금 받음)."""
+    """(색, 배지). 색은 연결 상태만, 배지는 활동("busy" 전송 중 / "pending" 받을 파일 대기 / "new" 방금 받음)."""
     if snap.get("mode") == "server":
         if snap.get("startup_error"):
             color = "red"
@@ -87,11 +87,42 @@ def icon_state(snap: dict, now: Optional[float] = None) -> Tuple[str, Optional[s
 
     if snap.get("active"):
         badge: Optional[str] = "busy"
+    elif snap.get("receivables"):
+        badge = "pending"
     elif received_badge_active(snap, now):
         badge = "new"
     else:
         badge = None
     return color, badge
+
+
+def receivable_menu_items(snap: dict, lang: str, max_items: int = 5) -> list[tuple[str, str]]:
+    """받을 파일 대기 항목을 트레이 메뉴 클릭 항목 `(offer_id, label)` 목록으로 만든다.
+
+    최대 `max_items` 건까지 개별 받기 항목을 내고, 초과분은 전송 창을 여는
+    요약 항목(`offer_id=""`) 1건으로 묶는다.
+    """
+    receivables = list(snap.get("receivables") or [])
+    if not receivables:
+        return []
+    limit = max(0, int(max_items))
+    items: list[tuple[str, str]] = []
+    for entry in receivables[:limit]:
+        offer_id = str(entry.get("offer_id") or "")
+        raw_name = entry.get("name")
+        name = tr("파일", lang) if not raw_name or raw_name == "파일" else str(raw_name)
+        size = _format_size(int(entry.get("total_size") or 0))
+        label = tr("받을 파일: {name} ({size}) — 받기", lang).format(
+            name=_short(name), size=size,
+        )
+        items.append((offer_id, label))
+    overflow = len(receivables) - limit
+    if overflow > 0:
+        items.append((
+            "",
+            tr("받을 파일 외 {n}건 — 전송 창 열기", lang).format(n=overflow),
+        ))
+    return items
 
 
 def status_lines(snap: dict, lang: str) -> list:

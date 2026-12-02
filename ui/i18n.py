@@ -183,6 +183,8 @@ STRINGS: dict[str, dict[str, str]] = {
         "↓ 받는 중: {name}": "↓ Receiving: {name}",
         "외 {n}건": "+{n} more",
         "최근 받음: {name} ({size}) · {time}": "Last received: {name} ({size}) · {time}",
+        "받을 파일: {name} ({size}) — 받기": "Receive: {name} ({size})",
+        "받을 파일 외 {n}건 — 전송 창 열기": "{n} more receivable(s) — Open Transfers",
 
         # main.py (_notify)
         "버전 불일치로 연결 실패": "Connection Failed: Version Mismatch",
