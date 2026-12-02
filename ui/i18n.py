@@ -25,7 +25,25 @@ STRINGS: dict[str, dict[str, str]] = {
         "서버": "Server",
         "클라이언트": "Client",
         "호스트": "Host",
+        "서버 PC 주소 (예: 100.64.0.1)": "Server PC address (e.g. 100.64.0.1)",
         "자동": "Auto",
+        "피어 선택": "Select Peer",
+        "Tailscale 피어 조회 중…": "Loading Tailscale peers…",
+        "같은 Tailscale 계정의 PC 선택": "Select a PC on your Tailscale network",
+        "오프라인": "offline",
+        "Tailscale에 연결되어 있지 않습니다. Tailscale을 켜거나 서버 IP를 직접 입력하세요.": (
+            "Tailscale is not connected. Start Tailscale or enter the server IP manually."
+        ),
+        "연결 가능한 다른 Tailscale 피어가 없습니다. 서버 PC에서 Tailscale이 실행 중인지 확인하세요.": (
+            "No other Tailscale peers found. Make sure Tailscale is running on the server PC."
+        ),
+        "다른 PC 입력값": "Other PC Setup",
+        "전체 복사": "Copy All",
+        "다른 PC를 클라이언트 모드로 설정할 때 아래 값을 입력하세요": (
+            "Enter these values when configuring another PC in Client mode"
+        ),
+        "호스트 주소 복사": "Copy host address",
+        "포트 복사": "Copy port",
         "포트": "Port",
         "노출": "Exposure",
         "Tailscale 자동": "Tailscale Auto",
@@ -36,6 +54,8 @@ STRINGS: dict[str, dict[str, str]] = {
         "인증": "Authentication",
         "인증 키": "Auth Key",
         "인증 키 표시/숨기기": "Show/hide auth key",
+        "인증 키 복사": "Copy auth key",
+        "복사됨": "Copied",
         "Tailscale 피어 로그 표시": "Show Tailscale peer logs",
         "인증에는 영향 없음 — HMAC 은 항상 필수": "No effect on authentication — HMAC is always required",
         "기기": "Device",
