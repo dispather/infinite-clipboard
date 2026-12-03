@@ -538,6 +538,7 @@ def test_windows_lazy_do_register_pumps_messages_avoiding_abba_deadlock(monkeypa
                 WM_DESTROY=0x0002,
                 WM_CLOSE=0x0010,
                 CF_HDROP=15,
+                CF_DIB=8,
                 HWND_MESSAGE=-3,
             )
             fake_w32gui = types.SimpleNamespace(

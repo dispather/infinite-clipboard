@@ -184,3 +184,28 @@ def test_win_open_clipboard_retry(monkeypatch):
         assert prov.owns_clipboard() is False, "clear 후 소유 아님"
     finally:
         prov.stop()
+
+
+def test_win_image_dib_roundtrip():
+    """이미지 offer → 표준 CF_DIB paste 시 유효한 BITMAPINFOHEADER DIB 가 제공돼야 한다."""
+    import io
+    import struct
+    from PIL import Image
+    from core.lazy_win import WindowsLazyProvider
+    from core.lazy_clipboard import FetchedContent, KIND_IMAGE
+
+    buf = io.BytesIO()
+    Image.new("RGB", (6, 4), (40, 80, 120)).save(buf, format="PNG")
+    png = buf.getvalue()
+
+    prov = WindowsLazyProvider()
+    try:
+        offer = _make_offer("image", [{"name": "c.png", "size": len(png), "hash": ""}], len(png))
+        assert prov.register_offer(offer, lambda oid: FetchedContent(kind=KIND_IMAGE, data=png)) is True
+        time.sleep(0.05)
+        dib = base64.b64decode(_paste("dib"))
+        header_size, width, height = struct.unpack("<Iii", dib[:12])
+        assert header_size == 40
+        assert (width, height) == (6, 4)
+    finally:
+        prov.stop()
