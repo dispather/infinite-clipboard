@@ -233,3 +233,60 @@ def test_receive_offer_dedup_guard_prevents_concurrent_double_fetch():
     assert len(fetch_calls) == 1, "in-flight 가드가 없으면 두 번 fetch 됨"
     with app._offer_lock:
         assert offer_id not in app._receiving_offer_ids, "가드 set 이 finally 에서 정리 안 됨"
+
+
+def test_handle_clip_offer_withdraw_does_not_block_network_thread():
+    """대용량 받기 offer 뒤 소용량 lazy offer 수신 시 옛 알림 withdraw 지연(예: 2s D-Bus 타임아웃)이
+    네트워크 수신 스레드의 _handle_clip_offer 반환을 블로킹하지 않아야 한다."""
+    app = _make_app()
+    app.config.lazy_paste = True
+    app._save_transfer_state = lambda *a, **k: None
+
+    class _LazyStub:
+        def is_supported(self, kind):
+            return kind in ("file", "image")
+
+        def clear(self):
+            pass
+
+        def register_offer(self, _offer, _cb):
+            return True
+
+        def owns_clipboard(self):
+            return True
+
+    app.lazy_provider = _LazyStub()
+    app._lazy_provider_inited = True
+
+    started = threading.Event()
+    release = threading.Event()
+    withdrawn = []
+
+    class _SlowWithdrawNotifier(_StubNotifier):
+        def withdraw(self, offer_id):
+            started.set()
+            release.wait(timeout=3.0)
+            withdrawn.append(offer_id)
+
+    _install_stub(app, _SlowWithdrawNotifier(supported=True))
+
+    peer = generate_peer_id()
+    old_oid = "old-large-receivable"
+    with app._offer_lock:
+        app.receivable_offers[old_oid] = {
+            "offer_id": old_oid, "source_peer": peer,
+            "name": "big.zip", "kind": "file", "total_size": 10_000_000, "created_at": 0.0,
+        }
+
+    small_offer = _offer_dict(peer, name="small.png")
+    t0 = time.monotonic()
+    app._handle_clip_offer(small_offer)
+    elapsed = time.monotonic() - t0
+
+    assert elapsed < 0.5, f"_handle_clip_offer 가 알림 withdraw 에서 블로킹됨 ({elapsed:.2f}s)"
+    assert started.wait(timeout=2.0), "백그라운드 withdraw 스레드가 시작되지 않음"
+    release.set()
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and withdrawn != [old_oid]:
+        time.sleep(0.02)
+    assert withdrawn == [old_oid]

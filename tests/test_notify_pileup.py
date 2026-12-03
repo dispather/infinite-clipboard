@@ -50,6 +50,16 @@ class _FakeDaemon:
         self.next_id = 1
         self.notify_calls = 0
         self.reject_notify = reject_notify
+        self.async_close_calls: list = []
+        self.sync_close_calls: list = []
+
+    def call(self, _bus, _path, _iface, method, params, *_rest):
+        if method == "CloseNotification":
+            nid = params.unpack()[0]
+            self.async_close_calls.append(nid)
+            self.open.discard(nid)
+            return None
+        raise AssertionError(f"unexpected async D-Bus method {method}")
 
     def call_sync(self, _bus, _path, _iface, method, params, *_rest):
         if method == "Notify":
@@ -65,7 +75,9 @@ class _FakeDaemon:
             self.open.add(nid)
             return _Variant("(u)", (nid,))
         if method == "CloseNotification":
-            self.open.discard(params.unpack()[0])
+            nid = params.unpack()[0]
+            self.sync_close_calls.append(nid)
+            self.open.discard(nid)
             return None
         raise AssertionError(f"unexpected D-Bus method {method}")
 
@@ -262,3 +274,84 @@ def test_app_replace_logs_one_line(caplog):
     lines = [r.getMessage() for r in caplog.records if "이전 받기 항목 대체" in r.getMessage()]
     assert len(lines) == 1
     assert "f.bin" not in lines[0]
+
+
+def test_withdraw_uses_async_dbus_call_not_call_sync():
+    """withdraw() 는 Gio 비동기 call() 로 블로킹 없이 닫고, stop() 은 sync=True 로 닫는다."""
+    class _SyncCloseForbiddenDaemon(_FakeDaemon):
+        def call_sync(self, _bus, _path, _iface, method, params, *_rest):
+            if method == "CloseNotification":
+                raise AssertionError("withdraw 에서 동기 CloseNotification 이 호출됨")
+            return super().call_sync(_bus, _path, _iface, method, params, *_rest)
+
+    d = _SyncCloseForbiddenDaemon()
+    n = _make_notifier(d)
+    assert _notify(n, "a1", slot="peer-a")
+    n.withdraw("a1")
+    assert d.async_close_calls == [1]
+    assert d.sync_close_calls == []
+    assert d.open == set()
+
+    # stop() 은 종료 직전 유실 방지를 위해 동기 call_sync 를 사용한다.
+    d2 = _FakeDaemon()
+    n2 = _make_notifier(d2)
+    assert _notify(n2, "a2", slot="peer-a")
+    n2.stop()
+    assert d2.sync_close_calls == [1]
+    assert d2.async_close_calls == []
+    assert d2.open == set()
+
+
+def test_concurrent_withdraw_does_not_close_reused_slot_notification():
+    """replaces_id 로 Notify 진행 중 옛 offer 의 withdraw 가 겹쳐도 새 알림 id 를 닫으면 안 된다."""
+    entered = threading.Event()
+    release = threading.Event()
+
+    class _SlowReplaceDaemon(_FakeDaemon):
+        def call_sync(self, bus, path, iface, method, params, *rest):
+            if method == "Notify" and params.unpack()[1] == 1:
+                entered.set()
+                release.wait(timeout=3.0)
+            return super().call_sync(bus, path, iface, method, params, *rest)
+
+    d = _SlowReplaceDaemon()
+    n = _make_notifier(d)
+    assert _notify(n, "a1", slot="peer-a")
+    assert d.open == {1}
+
+    t = threading.Thread(target=lambda: _notify(n, "a2", slot="peer-a"))
+    t.start()
+    assert entered.wait(timeout=2.0)
+
+    n.withdraw("a1")
+    release.set()
+    t.join(timeout=2.0)
+
+    assert d.async_close_calls == []
+    assert d.open == {1}
+
+
+def test_legacy_conn_without_async_call_falls_back_to_call_sync():
+    """Gio call() 이 없는 테스트 더블 등에서는 기존 call_sync 폴백으로 정상 동작한다."""
+    class _SyncOnlyDaemon:
+        def __init__(self):
+            self.open = set()
+            self.sync_close_calls = []
+
+        def call_sync(self, _bus, _path, _iface, method, params, *_rest):
+            if method == "Notify":
+                self.open.add(1)
+                return _Variant("(u)", (1,))
+            if method == "CloseNotification":
+                nid = params.unpack()[0]
+                self.sync_close_calls.append(nid)
+                self.open.discard(nid)
+                return None
+            raise AssertionError(method)
+
+    d = _SyncOnlyDaemon()
+    n = _make_notifier(d)
+    assert _notify(n, "a1", slot="peer-a")
+    n.withdraw("a1")
+    assert d.sync_close_calls == [1]
+    assert d.open == set()
