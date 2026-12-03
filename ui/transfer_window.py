@@ -81,9 +81,12 @@ def _format_eta(seconds: float, lang: str = "ko") -> str:
 
 
 def _open_folder(path: str) -> None:
-    """다운로드 폴더를 OS 파일 매니저로 연다 (ui/tray.py:_view_log 의 OS 분기 차용,
+    """저장 폴더를 OS 파일 매니저로 연다 (ui/tray.py:_view_log 의 OS 분기 차용,
     대상이 파일이 아닌 디렉토리라는 점만 다름 — Linux 는 kate 필요 없이 xdg-open 하나면 됨).
+    TTL 만료 등으로 임시 스테이징 폴더가 이미 정리된 경우 조용히 무시한다.
     """
+    if not path or not os.path.isdir(path):
+        return
     try:
         system = platform.system()
         if system == "Linux":
@@ -105,8 +108,8 @@ class TransferWindow(customtkinter.CTkToplevel):
         # config 가 None 이면 get_language 가 detect_os_locale() 로 폴백하므로
         # main.py 가 아직 config 를 안 넘겨도(--window 서브모드) 안전하게 동작.
         self._lang = get_language(config)
-        # "완료" 섹션 헤더의 폴더 열기 버튼용 — 목적지가 download_path 하나뿐이라
-        # 항목마다 중복 버튼을 두는 대신 헤더에 하나만 둔다.
+        # 받기 모드는 download_path, lazy 수신은 임시 스테이징 폴더(<temp>/ic_clipboard/<id>)로
+        # 항목마다 저장 경로가 다르므로 완료 행마다 폴더 열기 버튼을 둔다.
         self._config = config
 
         # M15: state_file 읽기(json.load)는 GUI 메인스레드(after 콜백)에서
@@ -132,6 +135,7 @@ class TransferWindow(customtkinter.CTkToplevel):
 
         self._active_widgets: dict[str, dict] = {}
         self._completed_ids: set[str] = set()
+        self._completed_widgets: dict[str, dict] = {}
         self._receivable_widgets: dict[str, dict] = {}
 
         # ── 받기 섹션 (v3.0 S4: lazy 미지원/실패 시 수동 수신) ──
@@ -203,24 +207,6 @@ class TransferWindow(customtkinter.CTkToplevel):
         ).pack(side="left")
         self._comp_count = Badge(comp_bar, text="0", variant="muted")
         self._comp_count.pack(side="left", padx=(t.SP[2], 0))
-
-        # 목적지가 download_path 하나뿐이라 완료 항목마다 폴더 열기 버튼을 두는
-        # 대신 섹션 헤더에 하나만 둔다(2026-07-10 제보 — 항목별 버튼은 전부 같은
-        # 폴더를 여는 중복이었음). "받기" 버튼으로 저장된 완료 항목이 실제로
-        # 하나라도 있을 때만 보인다 — lazy-paste 만 써온 사용자는 download_path
-        # 에 아무것도 없을 수 있어(파일이 어디로 붙여넣기됐는지 이 앱은 모름),
-        # 무조건 노출하면 무관한/빈 폴더를 여는 버튼처럼 오해를 산다(2026-07-10
-        # 리뷰 발견 — 처음엔 download_path 존재 여부로만 게이팅했었음).
-        self._open_folder_btn = None
-        download_path = getattr(self._config, "download_path", None)
-        if download_path:
-            self._open_folder_btn = customtkinter.CTkButton(
-                comp_bar, text=tr("폴더 열기", self._lang), width=68, height=24,
-                corner_radius=t.RADIUS["sm"], fg_color=t.relay_raised,
-                hover_color=t.signal_ok, text_color=t.terminal_text, font=t.FONT_META,
-                command=lambda p=download_path: _open_folder(p),
-            )
-        self._open_folder_btn_shown = False
 
         self._completed_frame = customtkinter.CTkScrollableFrame(
             self, fg_color=t.relay_surface,
@@ -300,9 +286,13 @@ class TransferWindow(customtkinter.CTkToplevel):
 
         for entry in completed:
             tid = entry.get("transfer_id", "")
-            if tid and tid not in self._completed_ids:
+            if not tid:
+                continue
+            if tid not in self._completed_ids:
                 self._add_completed_widget(entry)
                 self._completed_ids.add(tid)
+            else:
+                self._sync_completed_widget(tid, entry)
 
         # 카운트 배지 갱신
         self._active_count.configure(text=str(len(self._active_widgets)))
@@ -694,23 +684,31 @@ class TransferWindow(customtkinter.CTkToplevel):
                 side="left", padx=(0, t.SP[2] - 2)
             )
 
-        # 오른쪽: 크기 · 시간
-        customtkinter.CTkLabel(
+        tid = entry.get("transfer_id", "")
+        saved_dir = entry.get("saved_dir") or entry.get("path") or ""
+
+        # 오른쪽: 폴더 열기 버튼 (저장 경로가 있는 수신 항목만) + 크기 · 시간
+        folder_img = load_icon("folder-open", size=16, color="dim")
+        folder_btn = customtkinter.CTkButton(
+            frame,
+            text="" if folder_img is not None else tr("폴더 열기", self._lang),
+            image=folder_img,
+            width=26, height=26,
+            corner_radius=t.RADIUS["sm"],
+            fg_color="transparent",
+            hover_color=t.relay_raised,
+            text_color=t.spool_dim,
+            command=lambda p=saved_dir: _open_folder(p),
+        )
+        add_tooltip(folder_btn, tr("폴더 열기", self._lang))
+        if saved_dir:
+            folder_btn.pack(side="right", padx=(0, t.SP[2]))
+
+        meta_label = customtkinter.CTkLabel(
             frame, text=f"{_format_size(total_size)}  ·  {_format_time(completed_at)}",
             font=t.FONT_META, text_color=t.spool_dim,
-        ).pack(side="right", padx=(t.SP[2], t.SP[3]))
-
-        # 목적지가 download_path 하나뿐이라 항목별 "폴더 열기" 버튼은 전부 같은
-        # 폴더를 여는 중복이었다(2026-07-10 제보) — 완료 섹션 헤더의 버튼 1개로 통합.
-        # 단, 그 버튼은 "받기" 버튼으로 저장된 완료 항목이 실제로 하나라도 있을
-        # 때만 보인다(lazy-paste 만 써온 사용자에겐 무관한 폴더를 여는 버튼으로
-        # 오해를 살 수 있어서) — 한 번 나타나면 계속 유효하므로 숨기진 않는다.
-        if (
-            entry.get("via_receive_button") and self._open_folder_btn is not None
-            and not self._open_folder_btn_shown
-        ):
-            self._open_folder_btn.pack(side="right")
-            self._open_folder_btn_shown = True
+        )
+        meta_label.pack(side="right", padx=(t.SP[2], t.SP[2] if saved_dir else t.SP[3]))
 
         # 중앙: 파일명 (A5: 남은 폭에 맞춰 "…" 말줄임)
         name_lbl = customtkinter.CTkLabel(
@@ -719,6 +717,27 @@ class TransferWindow(customtkinter.CTkToplevel):
         )
         name_lbl.pack(side="left", fill="x", expand=True)
         bind_ellipsis(name_lbl, filename)
+
+        if tid:
+            self._completed_widgets[tid] = {
+                "frame": frame,
+                "meta_label": meta_label,
+                "open_folder_btn": folder_btn,
+                "saved_dir": saved_dir,
+            }
+
+    def _sync_completed_widget(self, transfer_id: str, entry: dict) -> None:
+        """완료 항목에 사후 보강된 saved_dir/path 가 들어오면 폴더 열기 대상을 갱신한다."""
+        w = self._completed_widgets.get(transfer_id)
+        if not w:
+            return
+        new_dir = entry.get("saved_dir") or entry.get("path") or ""
+        if new_dir and new_dir != w["saved_dir"]:
+            w["saved_dir"] = new_dir
+            w["open_folder_btn"].configure(command=lambda p=new_dir: _open_folder(p))
+            if not w["open_folder_btn"].winfo_ismapped():
+                w["open_folder_btn"].pack(side="right", padx=(0, t.SP[2]), before=w["meta_label"])
+                w["meta_label"].pack_configure(padx=(t.SP[2], t.SP[2]))
 
 
 if __name__ == "__main__":

@@ -2527,7 +2527,9 @@ class InfiniteClipboard:
             )
 
         self._clear_receivable(offer_id)
-        self._annotate_completed_transfer(offer_id, path=dest_dir, via_receive_button=True)
+        self._annotate_completed_transfer(
+            offer_id, path=dest_dir, saved_dir=dest_dir, via_receive_button=True,
+        )
         self._record_fetched_to_history(offer_id, fetched)
         self._notify(
             t("받기 완료", self._lang),
@@ -3077,7 +3079,7 @@ class InfiniteClipboard:
                 transfer_id, metadata, dest_dir=staging_dir,
                 conflict_policy=self.config.file_conflict_policy,
             )
-            self._finish_transfer(transfer_id)
+            self._finish_transfer(transfer_id, saved_dir=str(staging_dir))
             logger.info(f"[파일] 전체 완료, 임시 저장: {len(restored_paths)}개 파일")
 
             # H8: overwrite 정책을 선택했는데 기존 파일 unlink 실패로 skip 강등된
@@ -3305,19 +3307,22 @@ class InfiniteClipboard:
                 info["bytes_transferred"] = bytes_transferred
         self._save_transfer_state()  # 스로틀링: 0.5초 이내이면 무시
 
-    def _finish_transfer(self, transfer_id):
+    def _finish_transfer(self, transfer_id, saved_dir=None):
         """전송 완료 처리 → 활성에서 제거, 완료 목록에 추가"""
         finished_info = None
         with self._progress_lock:
             info = self._transfer_progress.pop(transfer_id, None)
             if info:
-                self._completed_transfers.append({
+                completed_entry = {
                     "transfer_id": transfer_id,
                     "filename": info["filename"],
                     "total_size": info["total_size"],
                     "direction": info["direction"],
                     "completed_at": time.time(),
-                })
+                }
+                if saved_dir:
+                    completed_entry["saved_dir"] = str(saved_dir)
+                self._completed_transfers.append(completed_entry)
                 if len(self._completed_transfers) > 20:
                     self._completed_transfers = self._completed_transfers[-20:]
                 finished_info = info

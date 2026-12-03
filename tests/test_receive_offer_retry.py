@@ -192,6 +192,47 @@ def test_receive_offer_success_annotates_completed_entry_with_path(tmp_path):
         )
     assert entry["via_receive_button"] is True
     assert entry["path"] == str(tmp_path / "downloads")
+    assert entry["saved_dir"] == str(tmp_path / "downloads")
+
+
+def test_finish_transfer_sets_saved_dir_for_lazy_receive_and_omits_for_send(tmp_path, monkeypatch):
+    """lazy 수신(_handle_transfer_complete → _finish_transfer)은 saved_dir 로
+    스테이징 폴더를 기록하고, 송신(_finish_transfer)은 saved_dir 를 남기지 않는다."""
+    import uuid
+    from types import SimpleNamespace
+
+    app = _make_app()
+    staging_root = tmp_path / "staging"
+    monkeypatch.setattr(app, "_staging_dir", lambda: staging_root)
+
+    # 1) lazy 수신 경로 (_handle_transfer_complete → _finish_transfer)
+    recv_tid = str(uuid.uuid4())
+    app._track_transfer(recv_tid, "lazy.bin", 2048, "receive")
+    with app._transfers_lock:
+        app.pending_transfers[recv_tid] = SimpleNamespace(
+            transfer_type="file", root_name=None,
+        )
+    expected_dir = staging_root / recv_tid
+    expected_dir.mkdir(parents=True)
+    saved_file = expected_dir / "lazy.bin"
+    saved_file.write_bytes(b"ok")
+    monkeypatch.setattr(
+        app.file_manager, "restore_folder",
+        lambda tid, meta, dest_dir, conflict_policy: ([str(saved_file)], []),
+    )
+    monkeypatch.setattr(app, "_signal_fetch", lambda tid, paths: True)
+    app._handle_transfer_complete({"transfer_id": recv_tid})
+
+    # 2) 송신 경로 (_finish_transfer without saved_dir)
+    send_tid = str(uuid.uuid4())
+    app._track_transfer(send_tid, "out.bin", 1024, "send")
+    app._finish_transfer(send_tid)
+
+    with app._progress_lock:
+        by_id = {e["transfer_id"]: e for e in app._completed_transfers}
+
+    assert by_id[recv_tid]["saved_dir"] == str(expected_dir)
+    assert "saved_dir" not in by_id[send_tid]
 
 
 def test_lazy_paste_completed_entry_has_no_path_field(tmp_path):
