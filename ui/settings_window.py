@@ -24,6 +24,7 @@ from typing import Optional
 import customtkinter
 
 from config import AppConfig, save_config
+from core.lazy_clipboard import BACKEND_WAYLAND, detect_backend
 from ui import theme as t
 # 주의: 위에서 theme 을 `t` 로 import 했으므로, i18n 의 t() 는 `tr` 로 별칭한다
 # (동일 이름이면 theme 모듈이 shadowing 되어 t.SP/t.tray_bg 등이 전부 깨진다).
@@ -580,13 +581,16 @@ class SettingsWindow(customtkinter.CTkToplevel):
             fg_color=t.relay_raised,
         ).pack(side="left", fill="x", expand=True)
         lazy_row.pack(fill="x")
+        is_darwin = platform.system() == "Darwin"
+        is_wayland = (not is_darwin) and (detect_backend() == BACKEND_WAYLAND)
+
         customtkinter.CTkLabel(
             inner, text=tr("켜면 붙여넣기 시 자동 수신, 끄면 전송창 [받기] 버튼으로만 수신", self._lang),
             font=t.FONT_META, text_color=t.spool_dim, anchor="w",
             wraplength=self._CAPTION_WRAP, justify="left",
-        ).pack(fill="x", pady=(0, t.SP[2]) if platform.system() == "Darwin" else (0, 0))
+        ).pack(fill="x", pady=(0, t.SP[2]) if (is_darwin or is_wayland) else (0, 0))
 
-        if platform.system() == "Darwin":
+        if is_darwin:
             # 2026-07-12 함정 #40: macOS 는 진짜 paste 와 Finder 자동 peek 을 구분할
             # 공개 API가 없어 이 스위치를 켜면 다른 기기에서 복사만 해도 자동 수신된다.
             customtkinter.CTkLabel(
@@ -625,6 +629,19 @@ class SettingsWindow(customtkinter.CTkToplevel):
                 wraplength=max(220, self._CAPTION_WRAP - self._label_width - t.SP[3]),
                 justify="left",
             )
+        elif is_wayland:
+            # 2026-12-03: Wayland 컴포지터는 대용량 lazy 파이프 전송 중 타임아웃(EPIPE)이
+            # 발생할 수 있어 5 MiB 초과 파일·이미지는 자동으로 명시 [받기] 모드로 전환된다.
+            self._wayland_lazy_notice_label = customtkinter.CTkLabel(
+                inner, text=tr(
+                    "Wayland 안내: 5 MiB를 초과하는 파일·이미지는 파이프 타임아웃 방지를 위해 "
+                    "자동으로 [받기] 모드로 전환됩니다",
+                    self._lang,
+                ),
+                font=t.FONT_META, text_color=t.signal_wait, anchor="w",
+                wraplength=self._CAPTION_WRAP, justify="left",
+            )
+            self._wayland_lazy_notice_label.pack(fill="x", pady=(0, 0))
 
     def _build_section_general(self, parent, config):
         from core.autostart import (

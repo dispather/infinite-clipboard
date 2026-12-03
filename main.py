@@ -1885,6 +1885,14 @@ class InfiniteClipboard:
                 self._fallback_notified_peers.discard(source_peer)
                 self._notify_state_changed()
         else:
+            # 받기 모드 폴백(macos_large_file / wayland_large_file / 미지원 kind / 등록 실패 등):
+            # 이전 소용량 lazy offer·캐시가 provider 에 남아 있으면 Ctrl+V 시 구 파일이
+            # 붙여넣어지므로, 이미 초기화된 provider 가 있을 때만 안전하게 정리한다.
+            if self.lazy_provider is not None:
+                try:
+                    self.lazy_provider.clear()
+                except Exception as e:
+                    logger.debug(f"받기 모드 전환 중 lazy_provider 정리 무시된 오류: {e}")
             # 기본 경로 — 명시적 '받기' (알림 + 전송창 받기 행). 자동 전송 없음.
             self._add_receivable(offer)
             logger.info(f"[offer] 수신(받기 모드): offer={offer_id[:8]}…")
