@@ -320,10 +320,19 @@ class WaylandLazyProvider(LazyClipboardProvider):
             if data is None:
                 data = b""
             with os.fdopen(fd, "wb") as f:
+                # os.fdopen 이 fd 소유권을 인수했으므로 finally 에서 중복 close 금지
+                fd = -1
                 f.write(data)
+        except BrokenPipeError as e:
+            logger.info(
+                f"Wayland lazy send 파이프 조기 종료(요청자 타임아웃/취소): "
+                f"mime={mime} ({e})"
+            )
         except Exception as e:
             logger.warning(f"Wayland lazy send 처리 실패: {e}")
-            try:
-                os.close(fd)
-            except OSError:
-                pass  # 규칙 #9
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass  # 규칙 #9

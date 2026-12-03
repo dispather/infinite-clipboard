@@ -760,3 +760,94 @@ def test_assemble_failure_wakes_fetch_immediately():
 
     assert event.is_set(), "조립 실패가 대기 중인 fetch 를 깨우지 못함 (hang 가능)"
     assert app._active_fetch["fail"] == "assemble_failed"
+
+
+def test_offer_wayland_large_file_forces_receive_mode(tmp_path, monkeypatch):
+    """2026-12-03 실기 반영: Linux Wayland(BACKEND_WAYLAND)에서 lazy_paste=True 일 때
+    WAYLAND_LAZY_MAX_BYTES(5 MiB) 초과 또는 크기 미상 offer 는 lazy 등록을 건너뛰고
+    명시 '받기' 모드로 자동 전환되어야 한다(Errno 32 타임아웃/포커스 peek 전송 방지).
+    반면 5 MiB 이하 소용량은 기존처럼 lazy provider 에 등록돼야 한다."""
+    import main as main_module
+    from main import WAYLAND_LAZY_MAX_BYTES
+    from core.lazy_clipboard import BACKEND_WAYLAND
+
+    monkeypatch.setattr(main_module, "detect_backend", lambda: BACKEND_WAYLAND)
+
+    app = _make_app("client", _free_port(), tmp_path / "dl", lazy_paste=True)
+    assert app.config.lazy_size_threshold_mb == 100  # macOS 문턱과 독립 동작 확인
+    stub = _StubProvider()
+    app.lazy_provider = stub
+    app._lazy_provider_inited = True
+
+    def _offer(kind, total_size):
+        o = {
+            "offer_id": str(uuid.uuid4()),
+            "source_peer": generate_peer_id(),
+            "kind": kind,
+            "items": [{"name": "item.bin", "size": 1024, "hash": ""}],
+            "created_at": time.time(),
+        }
+        if total_size is not ...:
+            o["total_size"] = total_size
+        return o
+
+    # 1) 5 MiB 이하 경계(0, 39.9 KB, 정확히 5 MiB) → lazy 등록 유지
+    for sz in (0, 39_900, WAYLAND_LAZY_MAX_BYTES):
+        stub.captured = None
+        app.receivable_offers.clear()
+        small = _offer("file", sz)
+        app._handle_clip_offer(small)
+        assert stub.captured is not None, f"Wayland 소용량({sz}B)이 받기 폴백됨"
+        assert stub.captured[0]["offer_id"] == small["offer_id"]
+        assert len(app.receivable_offers) == 0
+
+    # 2) 5 MiB 초과(5 MiB + 1B, 실기 실패 20.9 MB, 122.2 MB) + 이미지 초과 → 받기 전환
+    for kind, sz in (
+        ("file", WAYLAND_LAZY_MAX_BYTES + 1),
+        ("file", 20_900_000),
+        ("file", 122_200_000),
+        ("image", WAYLAND_LAZY_MAX_BYTES + 1024),
+    ):
+        stub.captured = None
+        app.receivable_offers.clear()
+        big = _offer(kind, sz)
+        app._handle_clip_offer(big)
+        assert stub.captured is None, f"Wayland 대용량({kind}, {sz}B)이 lazy 등록됨"
+        assert big["offer_id"] in app.receivable_offers
+
+    # 3) total_size 누락/음수/bool (parse_clip_offer 이후 방어 분기) → 보수적으로 받기 전환
+    monkeypatch.setattr(app.protocol, "parse_clip_offer", lambda d: d)
+    for bad in (..., -1, True):
+        stub.captured = None
+        app.receivable_offers.clear()
+        weird = _offer("file", bad)
+        app._handle_clip_offer(weird)
+        assert stub.captured is None, f"Wayland 크기 미상({bad!r})이 lazy 등록됨"
+        assert weird["offer_id"] in app.receivable_offers
+
+
+def test_offer_non_wayland_not_capped_by_wayland_limit(tmp_path, monkeypatch):
+    """X11 및 Windows 는 Wayland 5 MiB 폴백 상한을 적용받지 않아야 한다(회귀 방지)."""
+    import main as main_module
+    from core.lazy_clipboard import BACKEND_X11, BACKEND_WINDOWS
+
+    for backend, sys_name in ((BACKEND_X11, "Linux"), (BACKEND_WINDOWS, "Windows")):
+        monkeypatch.setattr(main_module, "detect_backend", lambda b=backend: b)
+        monkeypatch.setattr(main_module.platform, "system", lambda s=sys_name: s)
+
+        app = _make_app("client", _free_port(), tmp_path / f"dl_{backend}", lazy_paste=True)
+        stub = _StubProvider()
+        app.lazy_provider = stub
+        app._lazy_provider_inited = True
+
+        offer = {
+            "offer_id": str(uuid.uuid4()),
+            "source_peer": generate_peer_id(),
+            "kind": "file",
+            "items": [{"name": "mid.bin", "size": 20_900_000, "hash": ""}],
+            "total_size": 20_900_000,
+            "created_at": time.time(),
+        }
+        app._handle_clip_offer(offer)
+        assert stub.captured is not None, f"{backend} 환경에서 20.9 MB 가 받기 폴백됨"
+        assert len(app.receivable_offers) == 0
