@@ -153,18 +153,31 @@ class LinuxActionableNotifier(ActionableNotifier):
     def is_supported(self) -> bool:
         return self._supported
 
-    def _close_ids(self, notif_ids) -> None:
-        """CloseNotification — 이미 닫힌 id 여도 데몬은 무시하거나 에러를 돌려줄 뿐(silent)."""
+    def _close_ids(self, notif_ids, *, sync: bool = False) -> None:
+        """CloseNotification — 이미 닫힌 id 여도 데몬은 무시하거나 에러를 돌려줄 뿐(silent).
+
+        기본은 Gio 비동기 `call(..., callback=None)` 으로 호출 스레드 블로킹(데몬 타임아웃
+        2s 등)을 피하고, 종료 직전(`stop()`)에만 `sync=True` 로 전송 완료를 보장한다.
+        """
         if self._conn is None:
             return
+        call_async = None if sync else getattr(self._conn, "call", None)
         for notif_id in notif_ids:
             try:
-                self._conn.call_sync(
-                    "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
-                    "org.freedesktop.Notifications", "CloseNotification",
-                    self._glib.Variant("(u)", (notif_id,)),
-                    None, self._gio.DBusCallFlags.NONE, 2000, None,
-                )
+                if call_async is not None:
+                    call_async(
+                        "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+                        "org.freedesktop.Notifications", "CloseNotification",
+                        self._glib.Variant("(u)", (notif_id,)),
+                        None, self._gio.DBusCallFlags.NONE, 2000, None, None,
+                    )
+                else:
+                    self._conn.call_sync(
+                        "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+                        "org.freedesktop.Notifications", "CloseNotification",
+                        self._glib.Variant("(u)", (notif_id,)),
+                        None, self._gio.DBusCallFlags.NONE, 2000, None,
+                    )
             except Exception as e:
                 logger.debug(f"CloseNotification({notif_id}) 실패(무시): {e}")
 
@@ -184,6 +197,12 @@ class LinuxActionableNotifier(ActionableNotifier):
             return False
         with self._lock:
             replaces_id = self._slots.get(slot, 0) if slot is not None else 0
+            if replaces_id:
+                # 교체 Notify 진행 중 백그라운드 withdraw(옛 offer)가 이 id 를
+                # 닫아 새 알림까지 없애는 레이스를 막기 위해 옛 offer 매핑을 먼저 분리.
+                for oid in [o for o, n in self._by_offer.items() if n == replaces_id]:
+                    del self._by_offer[oid]
+                self._pending.pop(replaces_id, None)
         try:
             reply = self._conn.call_sync(
                 "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
@@ -275,4 +294,4 @@ class LinuxActionableNotifier(ActionableNotifier):
             self._slots.clear()
         # 종료 시 남은 알림을 화면/이력에서 지운다 — 안 지우면 이미
         # 죽은 프로세스로 이어지는, 눌러도 반응 없는 "받기" 버튼만 남는다.
-        self._close_ids(sorted(ids))
+        self._close_ids(sorted(ids), sync=True)

@@ -378,6 +378,11 @@ class InfiniteClipboard:
         # [receiver 측] OS lazy provider (첫 offer 수신 시 lazy-init). 미지원/헤드리스 None.
         self.lazy_provider = None
         self._lazy_provider_inited = False
+        # lazy provider 교체(clear→register_offer) 중 owns_clipboard() 일시 False 구간과
+        # _monitor_clipboard 의 has_changed() 실행 중 교체 완료 레이스를 막는 가드.
+        self._lazy_replace_lock = threading.Lock()
+        self._lazy_replacing = 0
+        self._lazy_replace_gen = 0
         # [receiver 측] 알림 "받기" 액션 버튼 백엔드 (첫 receivable offer 시 lazy-init).
         # 미지원/헤드리스면 None — 기존 plyer 기반 _notify() 로 폴백.
         self.actionable_notifier = None
@@ -1058,6 +1063,10 @@ class InfiniteClipboard:
 
     # ── 클립보드 처리 ──────────────────────────────────────────────────
 
+    def _get_lazy_replace_gen(self) -> int:
+        with self._lazy_replace_lock:
+            return self._lazy_replace_gen
+
     def _lazy_owns_clipboard(self) -> bool:
         """받는 PC 에서 lazy provider 가 현재 클립보드를 원격 offer placeholder 로 소유
         중이면 True → 모니터는 이번 폴링에서 클립보드 읽기를 건너뛴다.
@@ -1068,6 +1077,9 @@ class InfiniteClipboard:
         ② 받은 staging 경로로 offer 를 재broadcast 하는 self-loop 가 생긴다. 사용자가
         로컬에서 새로 복사하면 OS 가 소유권을 회수 → provider 가 False 반환 → 정상 재개.
         """
+        with self._lazy_replace_lock:
+            if self._lazy_replacing > 0:
+                return True
         prov = self.lazy_provider
         if prov is None:
             return False
@@ -1094,23 +1106,31 @@ class InfiniteClipboard:
                 if (self._is_network_active()
                         and not self._lazy_owns_clipboard()
                         and not self._has_pending_clip_write()):
+                    lazy_gen_before = self._get_lazy_replace_gen()
                     changed, content_type, content = self.clipboard.has_changed()
 
                     if changed and content is not None:
-                        logger.info(f"[클립보드] 변경 감지: {content_type}")
-                        if content_type == "files":
-                            # v3.0 S2c: eager 전송 대신 offer broadcast (paste 시점 fetch).
-                            sent_ok = self._announce_offer(content)
-                        elif content_type == "image":
-                            # v3.0 S3: 이미지도 lazy — raw bytes 임시 스냅샷 → offer
-                            sent_ok = self._announce_image_offer(content)
+                        if (self._lazy_owns_clipboard()
+                                or self._get_lazy_replace_gen() != lazy_gen_before
+                                or self._has_pending_clip_write()):
+                            logger.debug(
+                                f"[클립보드] lazy 교체/수신 적용 중 변경 감지 폐기: {content_type}"
+                            )
                         else:
-                            # 텍스트만 inline 전송 (작고 즉시성 중요)
-                            sent_ok = self._send_clipboard(content_type, content)
-                        if sent_ok is False:
-                            self.clipboard.invalidate_last_hash()
-                        if sent_ok is not None:
-                            self._add_to_history(content_type, content)
+                            logger.info(f"[클립보드] 변경 감지: {content_type}")
+                            if content_type == "files":
+                                # v3.0 S2c: eager 전송 대신 offer broadcast (paste 시점 fetch).
+                                sent_ok = self._announce_offer(content)
+                            elif content_type == "image":
+                                # v3.0 S3: 이미지도 lazy — raw bytes 임시 스냅샷 → offer
+                                sent_ok = self._announce_image_offer(content)
+                            else:
+                                # 텍스트만 inline 전송 (작고 즉시성 중요)
+                                sent_ok = self._send_clipboard(content_type, content)
+                            if sent_ok is False:
+                                self.clipboard.invalidate_last_hash()
+                            if sent_ok is not None:
+                                self._add_to_history(content_type, content)
 
             except Exception as e:
                 logger.error(f"클립보드 모니터링 오류: {e}")
@@ -1856,12 +1876,20 @@ class InfiniteClipboard:
         if lazy_paste_enabled and not macos_large_file and not wayland_large_file:
             provider = self._ensure_lazy_provider()
             if provider is not None and provider.is_supported(offer["kind"]):
+                with self._lazy_replace_lock:
+                    self._lazy_replacing += 1
+                    self._lazy_replace_gen += 1
                 try:
                     provider.clear()  # 이전 등록 해제 (supersede)
                     ok = provider.register_offer(offer, self._provider_fetch)
                 except Exception as e:
                     logger.warning(f"offer 등록 실패 — 받기 모드로: {e}")
                     ok = False
+                finally:
+                    with self._lazy_replace_lock:
+                        self._lazy_replacing -= 1
+                        if ok:
+                            self._lazy_replace_gen += 1
         elif lazy_paste_enabled and wayland_large_file:
             if has_valid_size:
                 logger.info(
@@ -1880,8 +1908,9 @@ class InfiniteClipboard:
             if old_receivable:
                 self._save_transfer_state(force=True)  # 옛 받기 목록 비움 반영
                 # 받기 알림이 새로 뜨지 않으니(교체 없음) 옛 «받기» 알림은 직접 회수.
-                for oid in stale_receivable:
-                    self._withdraw_receivable_notification(oid)
+                # 네트워크 수신 스레드에서 D-Bus 타임아웃(2s) 등으로 직후 fetch 패킷
+                # 수신을 막지 않도록 백그라운드로 위임한다.
+                self._withdraw_receivable_notifications_async(stale_receivable)
                 self._fallback_notified_peers.discard(source_peer)
                 self._notify_state_changed()
         else:
@@ -2315,6 +2344,24 @@ class InfiniteClipboard:
             notifier.withdraw(offer_id)
         except Exception as e:
             logger.debug(f"받기 알림 회수 실패(무시): offer={offer_id[:8]}… {e}")
+
+    def _withdraw_receivable_notifications_async(self, offer_ids) -> None:
+        """네트워크 수신 스레드에서 옛 «받기» 알림 회수를 백그라운드 스레드로 위임.
+
+        D-Bus CloseNotification 지연(2s 타임아웃)이나 느린 백엔드가 직후 lazy fetch
+        패킷 수신을 막지 않도록 호출 스레드를 즉시 반환한다.
+        """
+        if self.actionable_notifier is None or not offer_ids:
+            return
+        ids = list(offer_ids)
+
+        def _worker():
+            for oid in ids:
+                self._withdraw_receivable_notification(oid)
+
+        threading.Thread(
+            target=_worker, daemon=True, name="ic-notify-withdraw",
+        ).start()
 
     def _restore_receivables(self) -> None:
         """재시작 전 «받을 파일» 목록 복원 — 그 «뒤»에 상태 파일을 한 번 쓴다 (함정 #51).

@@ -934,3 +934,150 @@ def test_offer_large_file_fallback_clears_previous_lazy_provider(tmp_path, monke
     assert called == []
     assert cold_app.lazy_provider is None
     assert cold_big["offer_id"] in cold_app.receivable_offers
+
+
+def test_lazy_owns_clipboard_stays_true_during_clear_to_register_replace(tmp_path, monkeypatch):
+    """provider.clear()→register_offer() 교체 구간에서 provider.owns_clipboard() 가 일시 False 여도
+    app._lazy_owns_clipboard() 는 True 를 유지하고, 완료·실패·예외 뒤에는 실제 상태로 복구된다."""
+    import main as main_module
+    from core.lazy_clipboard import BACKEND_WAYLAND
+
+    monkeypatch.setattr(main_module, "detect_backend", lambda: BACKEND_WAYLAND)
+    monkeypatch.setattr(main_module.platform, "system", lambda: "Linux")
+
+    app = _make_app("client", _free_port(), tmp_path / "dl_replace", lazy_paste=True)
+
+    class _BlockingReplaceProvider:
+        def __init__(self):
+            self.owned = True
+            self.mode = "ok"
+            self.entered = threading.Event()
+            self.release = threading.Event()
+
+        def is_supported(self, kind):
+            return kind in ("file", "image")
+
+        def owns_clipboard(self):
+            return self.owned
+
+        def clear(self):
+            self.owned = False
+
+        def register_offer(self, _offer, _cb):
+            self.entered.set()
+            self.release.wait(timeout=3.0)
+            if self.mode == "raise":
+                raise RuntimeError("register boom")
+            if self.mode == "ok":
+                self.owned = True
+                return True
+            self.owned = False
+            return False
+
+    provider = _BlockingReplaceProvider()
+    app.lazy_provider = provider
+    app._lazy_provider_inited = True
+
+    def _offer():
+        return {
+            "offer_id": str(uuid.uuid4()),
+            "source_peer": generate_peer_id(),
+            "kind": "file",
+            "items": [{"name": "a.png", "size": 1024, "hash": ""}],
+            "total_size": 1024,
+            "created_at": time.time(),
+        }
+
+    # 1) 교체 중 owns_clipboard()=False 여도 _lazy_owns_clipboard()=True, 성공 후 True
+    t = threading.Thread(target=app._handle_clip_offer, args=(_offer(),))
+    t.start()
+    assert provider.entered.wait(timeout=2.0)
+    assert provider.owns_clipboard() is False
+    assert app._lazy_owns_clipboard() is True
+    provider.release.set()
+    t.join(timeout=2.0)
+    assert app._lazy_owns_clipboard() is True
+
+    # 2) 등록 실패(False) 시 finally 에서 가드 해제되어 False
+    provider.mode = "fail"
+    provider.entered.clear()
+    provider.release.clear()
+    t = threading.Thread(target=app._handle_clip_offer, args=(_offer(),))
+    t.start()
+    assert provider.entered.wait(timeout=2.0)
+    assert app._lazy_owns_clipboard() is True
+    provider.release.set()
+    t.join(timeout=2.0)
+    assert app._lazy_owns_clipboard() is False
+
+    # 3) 등록 예외 시에도 finally 에서 가드 해제되어 False
+    provider.mode = "raise"
+    provider.entered.clear()
+    provider.release.clear()
+    t = threading.Thread(target=app._handle_clip_offer, args=(_offer(),))
+    t.start()
+    assert provider.entered.wait(timeout=2.0)
+    assert app._lazy_owns_clipboard() is True
+    provider.release.set()
+    t.join(timeout=2.0)
+    assert app._lazy_owns_clipboard() is False
+
+
+def test_monitor_clipboard_discards_text_detected_during_lazy_replace(tmp_path, monkeypatch, caplog):
+    """_monitor_clipboard 의 has_changed() 실행 중 lazy 교체가 일어나면 그 변경 감지를 폐기하고,
+    교체 없는 정상 로컬 복사는 정상 전송한다(양성 대조)."""
+    import main as main_module
+    from core.lazy_clipboard import BACKEND_WAYLAND
+
+    monkeypatch.setattr(main_module, "detect_backend", lambda: BACKEND_WAYLAND)
+    monkeypatch.setattr(main_module.platform, "system", lambda: "Linux")
+
+    app = _make_app("client", _free_port(), tmp_path / "dl_mon", lazy_paste=True)
+    app.config.clipboard_check_interval = 0.01
+    app.running = True
+    stub = _StubProvider()
+    app.lazy_provider = stub
+    app._lazy_provider_inited = True
+
+    app._is_network_active = lambda: True
+    sent = []
+    history = []
+    invalidated = []
+    app._send_clipboard = lambda ctype, content: sent.append((ctype, content)) or True
+    app._add_to_history = lambda ctype, content: history.append((ctype, content))
+    app.clipboard.invalidate_last_hash = lambda: invalidated.append(True)
+
+    small_offer = {
+        "offer_id": str(uuid.uuid4()),
+        "source_peer": generate_peer_id(),
+        "kind": "file",
+        "items": [{"name": "a.png", "size": 1024, "hash": ""}],
+        "total_size": 1024,
+        "created_at": time.time(),
+    }
+
+    calls = {"n": 0}
+
+    def _has_changed():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            # has_changed() 수행 도중 lazy offer 등록이 끼어듦
+            app._handle_clip_offer(small_offer)
+            return (True, "text", "stale-clipboard-text")
+        app.running = False
+        return (True, "text", "fresh-local-text")
+
+    app.clipboard.has_changed = _has_changed
+
+    with caplog.at_level(logging.INFO, logger="infinite-clipboard"):
+        app._monitor_clipboard()
+
+    assert calls["n"] == 2
+    assert sent == [("text", "fresh-local-text")]
+    assert history == [("text", "fresh-local-text")]
+    assert invalidated == []
+    detect_logs = [
+        r.getMessage() for r in caplog.records
+        if "[클립보드] 변경 감지: text" in r.getMessage()
+    ]
+    assert len(detect_logs) == 1
