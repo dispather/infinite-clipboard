@@ -76,6 +76,11 @@ STRINGS: dict[str, dict[str, str]] = {
             "another device copies them (even without pasting on this Mac) "
             "— a macOS API limitation"
         ),
+        "Wayland 안내: 5 MiB를 초과하는 파일·이미지는 파이프 타임아웃 방지를 위해 "
+        "자동으로 [받기] 모드로 전환됩니다": (
+            "Wayland note: files and images over 5 MiB automatically switch to "
+            "[Receive] mode to prevent pipe timeouts"
+        ),
         "자동 받기 크기 제한": "Auto-receive Limit",
         "MB 이상은 [받기]로 전환": "MB+ switches to [Receive]",
         "1~10240 사이의 정수를 입력하세요": "Enter an integer between 1 and 10240",

@@ -653,3 +653,41 @@ def test_cleanup_now_validates_ttl_and_blocks_invalid_input(gui_root, monkeypatc
         assert win._ttl_error_label.cget("text") != ""
     finally:
         win.destroy()
+
+
+def test_wayland_lazy_notice_shown_only_on_wayland(gui_root, monkeypatch):
+    """2026-12-03: Linux Wayland 백엔드에서만 설정창 lazy_paste 섹션에 5 MiB 안내 문구가 표시되고,
+    영어 모드에서 한글 누출이 없어야 하며 X11 백엔드에서는 표시되지 않아야 한다."""
+    import re
+    import ui.settings_window as sw
+    from config import AppConfig
+    from core.lazy_clipboard import BACKEND_WAYLAND, BACKEND_X11
+
+    monkeypatch.setattr(sw, "_detect_tailscale_ip", lambda: "")
+    monkeypatch.setattr(sw, "_detect_tailscale_peers", lambda: [])
+    monkeypatch.setattr(sw.platform, "system", lambda: "Linux")
+
+    hangul_re = re.compile(r"[\uac00-\ud7a3\u1100-\u11ff\u3130-\u318f]")
+
+    # 1) Wayland — 한국어 / 영어 모드 모두 안내 라벨 표시
+    monkeypatch.setattr(sw, "detect_backend", lambda: BACKEND_WAYLAND)
+    for lang in ("ko", "en"):
+        win = sw.SettingsWindow(AppConfig(auth_key="x" * 32, language=lang))
+        try:
+            win.update()
+            assert hasattr(win, "_wayland_lazy_notice_label"), f"{lang} 모드에서 Wayland 안내 누락"
+            txt = str(win._wayland_lazy_notice_label.cget("text") or "")
+            assert "5 MiB" in txt
+            if lang == "en":
+                assert not hangul_re.search(txt), f"영어 모드 한글 누출: {txt}"
+        finally:
+            win.destroy()
+
+    # 2) X11 — Wayland 안내 라벨 미표시
+    monkeypatch.setattr(sw, "detect_backend", lambda: BACKEND_X11)
+    win_x11 = sw.SettingsWindow(AppConfig(auth_key="x" * 32, language="ko"))
+    try:
+        win_x11.update()
+        assert not hasattr(win_x11, "_wayland_lazy_notice_label")
+    finally:
+        win_x11.destroy()

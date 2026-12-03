@@ -851,3 +851,86 @@ def test_offer_non_wayland_not_capped_by_wayland_limit(tmp_path, monkeypatch):
         app._handle_clip_offer(offer)
         assert stub.captured is not None, f"{backend} 환경에서 20.9 MB 가 받기 폴백됨"
         assert len(app.receivable_offers) == 0
+
+
+def test_offer_large_file_fallback_clears_previous_lazy_provider(tmp_path, monkeypatch):
+    """소용량 lazy offer 등록 후 대용량 받기 폴백 시 이전 lazy provider 가 clear() 되어야 한다.
+
+    (a) Wayland(BACKEND_WAYLAND): 소용량 등록 후 대용량 수신 시 stub.clear() 호출 + clear() 예외 무해.
+    (b) macOS(Darwin / BACKEND_MACOS): 소용량 등록 후 lazy_size_threshold_mb 이상 수신 시 clear() 호출.
+    (c) lazy_provider 미초기화(None) 상태: _ensure_lazy_provider() 를 불필요하게 호출하지 않음.
+    """
+    import main as main_module
+    from main import WAYLAND_LAZY_MAX_BYTES
+    from core.lazy_clipboard import BACKEND_MACOS, BACKEND_WAYLAND
+
+    def _offer(total_size):
+        return {
+            "offer_id": str(uuid.uuid4()),
+            "source_peer": generate_peer_id(),
+            "kind": "file",
+            "items": [{"name": "item.bin", "size": total_size, "hash": ""}],
+            "total_size": total_size,
+            "created_at": time.time(),
+        }
+
+    # (a) Wayland: 소용량(100 KB) 등록 → 대용량(20.9 MB) 폴백 시 clear() 호출
+    monkeypatch.setattr(main_module, "detect_backend", lambda: BACKEND_WAYLAND)
+    monkeypatch.setattr(main_module.platform, "system", lambda: "Linux")
+    app = _make_app("client", _free_port(), tmp_path / "dl_wl", lazy_paste=True)
+    stub = _StubProvider()
+    app.lazy_provider = stub
+    app._lazy_provider_inited = True
+
+    small = _offer(100 * 1024)
+    app._handle_clip_offer(small)
+    assert stub.cleared == 1
+    assert stub.captured[0]["offer_id"] == small["offer_id"]
+
+    big = _offer(20_900_000)
+    assert big["total_size"] > WAYLAND_LAZY_MAX_BYTES
+    app._handle_clip_offer(big)
+    assert stub.cleared == 2
+    assert big["offer_id"] in app.receivable_offers
+
+    # clear() 가 예외를 던져도 받기 목록 등록은 정상 완료되어야 함
+    def _broken_clear():
+        raise RuntimeError("clear boom")
+
+    monkeypatch.setattr(stub, "clear", _broken_clear)
+    big2 = _offer(25_000_000)
+    app._handle_clip_offer(big2)
+    assert big2["offer_id"] in app.receivable_offers
+
+    # (b) macOS: 소용량(1 MB) 등록 → threshold(100 MB) 이상(120 MB) 폴백 시 clear() 호출
+    monkeypatch.setattr(main_module, "detect_backend", lambda: BACKEND_MACOS)
+    monkeypatch.setattr(main_module.platform, "system", lambda: "Darwin")
+    mac_app = _make_app("client", _free_port(), tmp_path / "dl_mac", lazy_paste=True)
+    mac_stub = _StubProvider()
+    mac_app.lazy_provider = mac_stub
+    mac_app._lazy_provider_inited = True
+
+    mac_small = _offer(1 * 1024 * 1024)
+    mac_app._handle_clip_offer(mac_small)
+    assert mac_stub.cleared == 1
+    assert mac_stub.captured[0]["offer_id"] == mac_small["offer_id"]
+
+    mac_big = _offer(120 * 1024 * 1024)
+    mac_app._handle_clip_offer(mac_big)
+    assert mac_stub.cleared == 2
+    assert mac_big["offer_id"] in mac_app.receivable_offers
+
+    # (c) lazy_provider 가 아직 초기화되지 않은 상태에서는 _ensure_lazy_provider() 를 부르지 않음
+    monkeypatch.setattr(main_module, "detect_backend", lambda: BACKEND_WAYLAND)
+    monkeypatch.setattr(main_module.platform, "system", lambda: "Linux")
+    cold_app = _make_app("client", _free_port(), tmp_path / "dl_cold", lazy_paste=True)
+    assert cold_app.lazy_provider is None
+    assert cold_app._lazy_provider_inited is False
+    called = []
+    monkeypatch.setattr(cold_app, "_ensure_lazy_provider", lambda: called.append(True))
+
+    cold_big = _offer(20_900_000)
+    cold_app._handle_clip_offer(cold_big)
+    assert called == []
+    assert cold_app.lazy_provider is None
+    assert cold_big["offer_id"] in cold_app.receivable_offers
