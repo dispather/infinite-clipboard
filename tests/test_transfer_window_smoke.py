@@ -209,18 +209,18 @@ def _find_completed_row(container, filename):
 
 
 def _has_open_folder_button(frame):
-    """실제로 화면에 배치된(mapped) 버튼만 센다.
+    """실제로 화면에 배치된(mapped) 폴더 열기 버튼만 센다.
 
     CTkButton(parent, ...) 는 pack()/grid() 를 호출하지 않아도 이미 parent 의
     winfo_children() 에 나타난다(Tk 위젯은 생성 시점에 부모의 자식이 되고,
     지오메트리 매니저가 실제 화면 배치를 결정) — 그래서 존재 여부만 보면
     "만들어놓고 숨긴" 버튼과 "실제로 보이는" 버튼을 구분 못 한다(2026-07-10
-    리뷰에서 실측 — 숨김 로직이 맞는데도 테스트가 통과하지 못하는 원인이었음).
+    리뷰에서 실측). 아이콘 전용 버튼은 text="" 이므로 frame 내 mapped
+    CTkButton 여부로 판정한다.
     """
     import customtkinter
     return any(
-        isinstance(child, customtkinter.CTkButton) and child.cget("text") == "폴더 열기"
-        and child.winfo_ismapped()
+        isinstance(child, customtkinter.CTkButton) and child.winfo_ismapped()
         for child in frame.winfo_children()
     )
 
@@ -230,29 +230,33 @@ def _count_open_folder_buttons(widget):
     import customtkinter
     count = 0
     for child in widget.winfo_children():
-        if (
-            isinstance(child, customtkinter.CTkButton) and child.cget("text") == "폴더 열기"
-            and child.winfo_ismapped()
-        ):
+        if isinstance(child, customtkinter.CTkButton) and child.winfo_ismapped():
             count += 1
         count += _count_open_folder_buttons(child)
     return count
 
 
-def test_completed_widgets_have_no_per_row_open_folder_button(gui_root, tmp_path):
-    """2026-07-10: 목적지가 download_path 하나뿐이라 완료 항목마다 '폴더 열기'
-    버튼을 두는 건 전부 같은 폴더를 여는 중복이었다 — 항목 행에는 더 이상
-    버튼이 없어야 하고(via_receive_button 여부 무관), 완료 섹션 헤더에 딱
-    하나만 있어야 한다."""
+def test_completed_receive_rows_have_per_row_open_folder_button(gui_root, tmp_path, monkeypatch):
+    """받기 완료 항목(download_path)과 lazy 수신 완료 항목(스테이징 폴더) 모두
+    완료 행마다 '폴더 열기' 버튼이 보이고 클릭 시 각 항목의 saved_dir 을 연다."""
+    from ui import transfer_window as tw_mod
+
+    opened = []
+    monkeypatch.setattr(tw_mod, "_open_folder", lambda p: opened.append(p))
+
+    downloads_dir = tmp_path / "downloads"
+    staging_dir = tmp_path / "staging" / "t-lazy"
     state_file = tmp_path / "transfer_state.json"
     receive_entry = {
         "transfer_id": "t-receive", "filename": "photo.png", "total_size": 100,
         "direction": "receive", "completed_at": 1.0,
-        "path": str(tmp_path / "downloads"), "via_receive_button": True,
+        "path": str(downloads_dir), "saved_dir": str(downloads_dir),
+        "via_receive_button": True,
     }
     lazy_entry = {
         "transfer_id": "t-lazy", "filename": "clip.png", "total_size": 50,
         "direction": "receive", "completed_at": 2.0,
+        "saved_dir": str(staging_dir),
     }
     _write_state(state_file, [], completed=[receive_entry, lazy_entry])
     win = _make_window(gui_root, state_file)
@@ -261,38 +265,92 @@ def test_completed_widgets_have_no_per_row_open_folder_button(gui_root, tmp_path
         lazy_frame = _find_completed_row(win._completed_frame, "clip.png")
         assert receive_frame is not None and lazy_frame is not None
 
-        assert not _has_open_folder_button(receive_frame), (
-            "받기 완료 항목 행에 '폴더 열기' 버튼이 남아있음 (헤더로 통합됐어야 함)"
-        )
-        assert not _has_open_folder_button(lazy_frame), (
-            "lazy-paste 완료 항목 행에 '폴더 열기' 버튼이 잘못 뜸"
-        )
-        assert _count_open_folder_buttons(win) == 1, (
-            "완료 섹션 헤더에 '폴더 열기' 버튼이 정확히 1개여야 함"
-        )
+        assert _has_open_folder_button(receive_frame), "받기 완료 행에 폴더 열기 버튼 없음"
+        assert _has_open_folder_button(lazy_frame), "lazy 수신 완료 행에 폴더 열기 버튼 없음"
+        assert _count_open_folder_buttons(win._completed_frame) == 2
+
+        win._completed_widgets["t-receive"]["open_folder_btn"].invoke()
+        win._completed_widgets["t-lazy"]["open_folder_btn"].invoke()
+        assert opened == [str(downloads_dir), str(staging_dir)]
     finally:
         win.destroy()
 
 
-def test_open_folder_header_button_hidden_when_no_receive_flow_completed(gui_root, tmp_path):
-    """2026-07-10 리뷰 발견: 헤더 버튼을 config.download_path 존재만으로 노출하면,
-    lazy-paste 만 써온 사용자(받기 버튼 완료 항목이 하나도 없음)에게 실제 파일과
-    무관한 download_path 를 여는 버튼이 뜬다 — via_receive_button 완료 항목이
-    하나도 없으면 숨겨져 있어야 한다."""
+def test_completed_send_and_legacy_rows_have_no_open_folder_button(gui_root, tmp_path):
+    """송신 완료 항목이나 saved_dir/path 가 없는 구형 항목에는 폴더 열기 버튼이 안 보인다."""
     state_file = tmp_path / "transfer_state.json"
-    lazy_entry = {
-        "transfer_id": "t-lazy-only", "filename": "clip.png", "total_size": 50,
-        "direction": "receive", "completed_at": 1.0,
+    send_entry = {
+        "transfer_id": "t-send", "filename": "sent.zip", "total_size": 100,
+        "direction": "send", "completed_at": 1.0,
     }
-    _write_state(state_file, [], completed=[lazy_entry])
+    legacy_entry = {
+        "transfer_id": "t-legacy", "filename": "old.png", "total_size": 50,
+        "direction": "receive", "completed_at": 2.0,
+    }
+    _write_state(state_file, [], completed=[send_entry, legacy_entry])
     win = _make_window(gui_root, state_file)
     try:
-        assert _count_open_folder_buttons(win) == 0, (
-            "받기 버튼 완료 항목이 없는데 '폴더 열기' 버튼이 보임 — download_path 와 "
-            "무관한 lazy-paste 사용자에게 오해를 줌"
-        )
+        send_frame = _find_completed_row(win._completed_frame, "sent.zip")
+        legacy_frame = _find_completed_row(win._completed_frame, "old.png")
+        assert send_frame is not None and legacy_frame is not None
+        assert not _has_open_folder_button(send_frame)
+        assert not _has_open_folder_button(legacy_frame)
+        assert _count_open_folder_buttons(win._completed_frame) == 0
     finally:
         win.destroy()
+
+
+def test_completed_row_syncs_saved_dir_after_annotate(gui_root, tmp_path, monkeypatch):
+    """처음 스테이징 경로로 그려진 완료 행이 이후 _annotate_completed_transfer 로
+    download_path 가 반영되면 다음 폴링에서 폴더 열기 대상이 갱신된다."""
+    from ui import transfer_window as tw_mod
+
+    opened = []
+    monkeypatch.setattr(tw_mod, "_open_folder", lambda p: opened.append(p))
+
+    staging_dir = tmp_path / "staging" / "t-sync"
+    downloads_dir = tmp_path / "downloads"
+    state_file = tmp_path / "transfer_state.json"
+    initial_entry = {
+        "transfer_id": "t-sync", "filename": "sync.png", "total_size": 80,
+        "direction": "receive", "completed_at": 1.0,
+        "saved_dir": str(staging_dir),
+    }
+    _write_state(state_file, [], completed=[initial_entry])
+    win = _make_window(gui_root, state_file)
+    try:
+        updated_entry = dict(initial_entry)
+        updated_entry["path"] = str(downloads_dir)
+        updated_entry["saved_dir"] = str(downloads_dir)
+        updated_entry["via_receive_button"] = True
+        with win._state_lock:
+            win._latest_state = {"active": {}, "completed": [updated_entry], "receivable": []}
+        win._poll_state()
+        win.update()
+
+        win._completed_widgets["t-sync"]["open_folder_btn"].invoke()
+        assert opened == [str(downloads_dir)]
+    finally:
+        win.destroy()
+
+
+def test_open_folder_ignores_nonexistent_dir(tmp_path, monkeypatch):
+    """만료 등으로 스테이징 폴더가 삭제된 경우 _open_folder 는 OS 파일 매니저를 호출하지 않는다."""
+    from ui import transfer_window as tw_mod
+
+    spawned = []
+    monkeypatch.setattr(tw_mod.subprocess, "Popen", lambda cmd: spawned.append(cmd))
+    monkeypatch.setattr(tw_mod.platform, "system", lambda: "Linux")
+
+    missing = tmp_path / "missing"
+    tw_mod._open_folder("")
+    tw_mod._open_folder(str(missing))
+    assert spawned == []
+
+    existing = tmp_path / "existing"
+    existing.mkdir()
+    tw_mod._open_folder(str(existing))
+    assert spawned == [["xdg-open", str(existing)]]
 
 
 # ── 2026-09-28 UX 검토 A1: 받기 항목이 있어도 완료 목록이 창 안에 보여야 함 ──
