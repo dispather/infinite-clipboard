@@ -64,7 +64,10 @@ from core.file_transfer import (
 )
 from core.privacy import detect_sensitive_kind
 # v3.0 lazy provider (OS 별 백엔드 팩토리 — 헤드리스/미지원 시 None graceful)
-from core.lazy_clipboard import get_lazy_provider, FetchedContent, KIND_FILE, KIND_IMAGE, GracePeek
+from core.lazy_clipboard import (
+    get_lazy_provider, FetchedContent, KIND_FILE, KIND_IMAGE, GracePeek,
+    detect_backend, BACKEND_WAYLAND,
+)
 from core.actionable_notify import get_actionable_notifier
 from core import updater
 from ui import window_guard
@@ -257,6 +260,11 @@ HARD_PEEK_GRACE_SECONDS = 0.35
 # 소용량 파일/이미지(5MB 이하)는 등록 직후 grace 를 생략해 빠른 Ctrl+C→Ctrl+V 1회 성공 보장.
 # _NOTIFY_SIZE_THRESHOLD(10MB) 미만이라 OS 자동 peek 이 먼저 읽더라도 전송창 팝업/알림이 뜨지 않는다.
 SMALL_FILE_GRACE_BYPASS_BYTES = 5 * 1024 * 1024
+
+# Wayland(ext-data-control-v1)는 요청자 식별이 불가하고 대용량 전송 중 파이프 타임아웃
+# (BrokenPipeError / Errno 32) 및 포커스 peek 자동전송 위험이 크므로, 5 MiB 초과 또는 크기
+# 미상 offer 는 lazy 등록을 생략하고 명시 '받기' 모드로 자동 전환한다(2026-12-03 실기 반영).
+WAYLAND_LAZY_MAX_BYTES = SMALL_FILE_GRACE_BYPASS_BYTES
 
 # 방금 받은 원격 이미지가 클라우드 클립보드/RDP 로 재압축돼 로컬 복사로 돌아오는 반사 억제 창(초)
 OFFER_ECHO_SUPPRESS_SECONDS = 10.0
@@ -1826,6 +1834,12 @@ class InfiniteClipboard:
         # 원래는 전송창 auto-popup 임계값)가 너무 자주 걸려 불편하다 해서 별도
         # 설정 가능 필드로 분리 — 문턱을 올리면 10MB~문턱 구간 파일도 전송창이
         # 자동으로 뜰 수 있음(트레이드오프를 사용자가 명시적으로 감수, 강제 아님).
+        raw_total_size = offer.get("total_size")
+        has_valid_size = (
+            isinstance(raw_total_size, (int, float))
+            and not isinstance(raw_total_size, bool)
+            and raw_total_size >= 0
+        )
         lazy_threshold_bytes = (
             getattr(self.config, "lazy_size_threshold_mb", 100) * 1024 * 1024
         )
@@ -1833,8 +1847,13 @@ class InfiniteClipboard:
             platform.system() == "Darwin"
             and offer.get("total_size", 0) >= lazy_threshold_bytes
         )
+        wayland_large_file = (
+            detect_backend() == BACKEND_WAYLAND
+            and (not has_valid_size or raw_total_size > WAYLAND_LAZY_MAX_BYTES)
+        )
+        lazy_paste_enabled = bool(getattr(self.config, "lazy_paste", False))
         ok = False
-        if getattr(self.config, "lazy_paste", False) and not macos_large_file:
+        if lazy_paste_enabled and not macos_large_file and not wayland_large_file:
             provider = self._ensure_lazy_provider()
             if provider is not None and provider.is_supported(offer["kind"]):
                 try:
@@ -1843,6 +1862,18 @@ class InfiniteClipboard:
                 except Exception as e:
                     logger.warning(f"offer 등록 실패 — 받기 모드로: {e}")
                     ok = False
+        elif lazy_paste_enabled and wayland_large_file:
+            if has_valid_size:
+                logger.info(
+                    f"[offer] Wayland 대용량({format_size(int(raw_total_size))} > "
+                    f"{format_size(WAYLAND_LAZY_MAX_BYTES)}) — 받기 모드로 전환: "
+                    f"offer={offer_id[:8]}…"
+                )
+            else:
+                logger.info(
+                    f"[offer] Wayland 크기 미상(total_size={raw_total_size!r}) — "
+                    f"받기 모드로 전환: offer={offer_id[:8]}…"
+                )
         if ok:
             # opt-in lazy paste — Ctrl+V 로 바로 가져옴. 알림 무음 (Gate S4).
             logger.info(f"[offer] 수신·등록(OK, lazy-paste): offer={offer_id[:8]}…")
