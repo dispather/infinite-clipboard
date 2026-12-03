@@ -6,6 +6,7 @@ WindowsLazyProvider 가 지연 등록한 클립보드를 **다른 프로세스**
 
 argv:
   "png"   → 등록 "PNG" 포맷 raw 바이트를 base64 로 stdout (ctypes — 대용량 안전)
+  "dib"   → 표준 CF_DIB 포맷 바이트를 base64 로 stdout
   "hdrop" → CF_HDROP 경로 목록을 줄당 하나로 stdout (pywin32 가 DROPFILES 파싱)
 
 언더스코어 접두 파일명이라 pytest 가 테스트로 수집하지 않는다.
@@ -31,12 +32,12 @@ _k32.GlobalSize.argtypes = [ctypes.c_void_p]
 _FMT_PNG = win32clipboard.RegisterClipboardFormat("PNG")
 
 
-def _paste_png() -> int:
+def _paste_raw(fmt: int) -> int:
     if not _u32.OpenClipboard(None):
         sys.stderr.write(f"OpenClipboard 실패: {_k32.GetLastError()}\n")
         return 3
     try:
-        h = _u32.GetClipboardData(_FMT_PNG)  # owner 의 WM_RENDERFORMAT 유발
+        h = _u32.GetClipboardData(fmt)  # owner 의 WM_RENDERFORMAT 유발
         if not h:
             sys.stderr.write(f"GetClipboardData NULL: {_k32.GetLastError()}\n")
             return 3
@@ -65,7 +66,11 @@ def _paste_hdrop() -> int:
 
 def main() -> int:
     kind = sys.argv[1] if len(sys.argv) > 1 else "png"
-    return _paste_hdrop() if kind == "hdrop" else _paste_png()
+    if kind == "hdrop":
+        return _paste_hdrop()
+    if kind == "dib":
+        return _paste_raw(win32con.CF_DIB)
+    return _paste_raw(_FMT_PNG)
 
 
 if __name__ == "__main__":

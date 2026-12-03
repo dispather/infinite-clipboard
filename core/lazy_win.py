@@ -16,7 +16,8 @@ paste 시 OS 가 owner 에게 WM_RENDERFORMAT 송신 → 핸들러에서 fetch �
    프리픽스를 썼다. 실제 소비자(Explorer/이미지 앱)는 진짜 포맷을 기대하므로:
    - 파일: **CF_HDROP** (DROPFILES 구조 + UTF-16LE 더블널 경로 목록) + 즉시 등록
      "Preferred DropEffect"=copy. ← FetchedContent.paths
-   - 이미지: 등록 **"PNG"** (raw PNG 바이트, opaque HGLOBAL). ← FetchedContent.data
+   - 이미지: 등록 **"PNG"** (raw PNG 바이트, opaque HGLOBAL) + 표준 **CF_DIB** (BITMAPINFOHEADER
+     + 픽셀 데이터, Chrome/Edge 등 표준 Windows 앱 호환). ← FetchedContent.data
    프리픽스 없음 — GlobalSize 라운딩 패딩은 PNG 디코더/DROPFILES 더블널이 무시.
 
 ── 스레딩 ───────────────────────────────────────────────────────────────
@@ -52,7 +53,7 @@ from core.lazy_clipboard import (
 )
 # 모니터(WindowsClipboardHandler)와 OpenClipboard 경합을 직렬화하는 프로세스 전역 락.
 # clipboard_manager 는 비-Windows 안전하게 import 되고 lazy_win 보다 먼저 로드돼 있다.
-from core.clipboard_manager import WINDOWS_CLIPBOARD_LOCK
+from core.clipboard_manager import WINDOWS_CLIPBOARD_LOCK, png_to_dib_bytes
 
 # pywin32 + Win32 API — 부재/비-Windows 면 ImportError/AttributeError → 팩토리가 잡아 None
 import win32clipboard
@@ -378,7 +379,7 @@ class WindowsLazyProvider(LazyClipboardProvider):
 
     def _formats_for_kind(self, kind: str) -> list:
         if kind == KIND_IMAGE:
-            return [_FMT_PNG]
+            return [_FMT_PNG, win32con.CF_DIB]
         return [win32con.CF_HDROP]  # KIND_FILE
 
     @staticmethod
@@ -479,6 +480,8 @@ class WindowsLazyProvider(LazyClipboardProvider):
         try:
             if kind == KIND_IMAGE and fmt == _FMT_PNG:
                 _u32.SetClipboardData(fmt, _hglobal(cache.data))
+            elif kind == KIND_IMAGE and fmt == win32con.CF_DIB:
+                _u32.SetClipboardData(fmt, _hglobal(png_to_dib_bytes(cache.data)))
             elif kind == KIND_FILE and fmt == win32con.CF_HDROP:
                 _u32.SetClipboardData(fmt, _hglobal(build_dropfiles(cache.paths)))
         except Exception as e:

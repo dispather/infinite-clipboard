@@ -109,6 +109,27 @@ def _image_to_png_bytes(image: Image.Image) -> bytes:
     return buffer.getvalue()
 
 
+def png_to_dib_bytes(png_bytes: bytes) -> bytes:
+    """PNG 바이트를 Windows CF_DIB(BITMAPFILEHEADER 14바이트 제거 BMP)로 변환한다.
+
+    투명 채널이 포함된 이미지(RGBA, LA, 투명 팔레트 P)는 검정 배경으로 뭉개지지
+    않도록 흰 배경(255, 255, 255)에 합성한 뒤 RGB 로 변환한다.
+    """
+    image = Image.open(io.BytesIO(png_bytes))
+    if image.mode in ("RGBA", "LA") or (
+        image.mode == "P" and "transparency" in image.info
+    ):
+        rgba = image.convert("RGBA")
+        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+        bg.paste(rgba, mask=rgba.split()[3])
+        rgb = bg
+    else:
+        rgb = image.convert("RGB")
+    output = io.BytesIO()
+    rgb.save(output, "BMP")
+    return output.getvalue()[14:]  # BMP 파일 헤더 14바이트 제거
+
+
 # 수신 클립보드 반영 후 로컬 모니터가 이를 새 복사로 오인해 재발신하지 않도록
 # 기다리는 유예 창(초) — 외부 subprocess(wl-copy/pbcopy) 완료 시점 기준으로 적용한다.
 WRITE_IGNORE_SECONDS = 0.8
@@ -452,11 +473,7 @@ class WindowsClipboard:
 
             elif content_type == "image":
                 image_data = base64.b64decode(data)
-                image = Image.open(io.BytesIO(image_data))
-
-                output = io.BytesIO()
-                image.convert("RGB").save(output, "BMP")
-                bmp_data = output.getvalue()[14:]  # BMP 파일 헤더 14바이트 제거
+                bmp_data = png_to_dib_bytes(image_data)
 
                 self.win32clipboard.SetClipboardData(self.win32con.CF_DIB, bmp_data)
                 logger.info("이미지 클립보드 설정 완료")
