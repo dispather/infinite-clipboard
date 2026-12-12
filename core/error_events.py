@@ -104,8 +104,12 @@ _RE_IPV4 = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b")
 # branch would eat the first 8 hex digits and leave a per-UUID tail (<id>-<n>d<n>e-...),
 # giving every UUID its own signature.
 _RE_UUID = re.compile(r"\b[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\b")
+_RE_HEXPREFIX = re.compile(r"\b0[xX][0-9a-fA-F]+\b")
 _RE_HEXID = re.compile(r"\b[0-9a-fA-F]{6,}\b")
 _RE_NUM = re.compile(r"\d+(?:[.,]\d+)*")
+# Win32 시스템 오류코드(winerr=0..99999)는 원인 판별 키라 <n> 으로 뭉개지 않고 보존한다.
+# _RE_QUOTED 이후에 적용하므로 따옴표 안 문자열의 우연한 일치는 이미 <s> 로 치환된다.
+_RE_WINERR = re.compile(r"\bwinerr=\d{1,5}\b")
 _RE_SPACE = re.compile(r"\s+")
 
 
@@ -118,8 +122,22 @@ def normalize_head(message: str) -> str:
     s = _RE_POSIXPATH.sub("<path>", s)
     s = _RE_IPV4.sub("<ip>", s)
     s = _RE_UUID.sub("<id>", s)
+    saved_winerrs: List[str] = []
+
+    def _hold_winerr(match: re.Match) -> str:
+        idx = len(saved_winerrs)
+        saved_winerrs.append(match.group(0))
+        # g..p 글자만 써서 _RE_HEXID([0-9a-fA-F])·_RE_NUM(\d)·_RE_SPACE(\s) 모두 회피
+        tag = "".join(chr(ord("g") + int(d)) for d in str(idx))
+        return f"\x00werr_{tag}\x00"
+
+    s = _RE_WINERR.sub(_hold_winerr, s)
+    s = _RE_HEXPREFIX.sub("<id>", s)
     s = _RE_HEXID.sub("<id>", s)
     s = _RE_NUM.sub("<n>", s)
+    for idx, token in enumerate(saved_winerrs):
+        tag = "".join(chr(ord("g") + int(d)) for d in str(idx))
+        s = s.replace(f"\x00werr_{tag}\x00", token)
     s = _RE_SPACE.sub(" ", s).strip()
     return s[:HEAD_MAX]
 
