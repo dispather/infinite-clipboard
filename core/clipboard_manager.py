@@ -138,6 +138,12 @@ WRITE_IGNORE_SECONDS = 0.8
 # 일부 앱이 단일 Ctrl+C 로 클립보드 포맷을 2회 연속 기록하는 중복 이벤트를 거른다.
 RECOPY_COOLDOWN_SECONDS = 1.5
 
+# 같은 OS 시퀀스 번호에서 클립보드 읽기가 실패했을 때 재시도 간격(초) — 지수 백오프 + 상한.
+# 실패가 이어져도 0.5초 무한 재시도·오류 폭주를 막고, 시퀀스 변경·쓰기·성공 시 즉시 초기화한다.
+READ_ERROR_BACKOFF_INITIAL = 2.0
+READ_ERROR_BACKOFF_FACTOR = 2.0
+READ_ERROR_BACKOFF_MAX = 30.0
+
 
 class ClipboardManager:
     """크로스 플랫폼 클립보드를 관리하는 클래스 (OS 분기 팩토리)"""
@@ -150,6 +156,10 @@ class ClipboardManager:
         self._last_change_at: float = 0.0
         # 자기 자신의 변경으로 인한 재전송 방지 (타임스탬프 기반)
         self._ignore_until: float = 0.0
+        # 같은 seq 에서 읽기 실패 시 지수 백오프(음성 캐시)
+        self._read_error_seq: Optional[int] = None
+        self._read_error_count: int = 0
+        self._read_error_until: float = 0.0
 
         # OS별 클립보드 핸들러 초기화
         if SYSTEM == "Windows":
@@ -169,11 +179,18 @@ class ClipboardManager:
         except Exception:
             return None
 
+    def _clear_read_error_locked(self) -> None:
+        """읽기 실패 음성 캐시를 초기화한다 (호출자는 _state_lock 을 쥐고 있어야 함)."""
+        self._read_error_seq = None
+        self._read_error_count = 0
+        self._read_error_until = 0.0
+
     def invalidate_last_hash(self) -> None:
         """직전 전송 실패 시 해시/시퀀스 기록을 비워 다음 폴링·재연결 뒤 재시도하게 한다."""
         with self._state_lock:
             self._last_content_hash = None
             self._last_seq = None
+            self._clear_read_error_locked()
 
     def get_clipboard_content(self) -> Tuple[str, Any]:
         """
@@ -233,6 +250,7 @@ class ClipboardManager:
                 if success:
                     self._last_content_hash = content_hash
                     self._last_seq = seq
+                    self._clear_read_error_locked()
                     # 쓰기 완료 시점 기준으로 유예 창 재설정 (도구 지연으로 에코가 새는 것 차단)
                     self._ignore_until = time.monotonic() + WRITE_IGNORE_SECONDS
                 elif self._write_gen == start_gen + 1:
@@ -255,6 +273,8 @@ class ClipboardManager:
             ignore_until = self._ignore_until
             last_seq = self._last_seq
             last_hash = self._last_content_hash
+            read_error_seq = self._read_error_seq
+            read_error_until = self._read_error_until
 
         if now < ignore_until:
             # 유예 구간: D-Bus/watch 버퍼만 드레인하되, 일시적 "empty" 나 지연 전 옛
@@ -280,9 +300,37 @@ class ClipboardManager:
             # OS 시퀀스 번호가 변하지 않았으면 무거운 클립보드 읽기/PNG 재인코딩 생략
             return (False, "", None)
 
+        if (
+            seq is not None
+            and read_error_seq is not None
+            and seq == read_error_seq
+            and now < read_error_until
+        ):
+            # 같은 시퀀스에서 직전 읽기가 실패함 — 백오프 만료 전까지 재시도 생략
+            return (False, "", None)
+
         content_type, data = self.get_clipboard_content()
+        read_failed = bool(getattr(self._handler, "_last_read_failed", False))
 
         if content_type == "empty":
+            if read_failed and seq is not None:
+                with self._state_lock:
+                    if self._write_gen == gen:
+                        if self._read_error_seq == seq:
+                            self._read_error_count += 1
+                        else:
+                            self._read_error_seq = seq
+                            self._read_error_count = 1
+                        delay = min(
+                            READ_ERROR_BACKOFF_INITIAL
+                            * (READ_ERROR_BACKOFF_FACTOR ** (self._read_error_count - 1)),
+                            READ_ERROR_BACKOFF_MAX,
+                        )
+                        self._read_error_until = now + delay
+            elif not read_failed:
+                with self._state_lock:
+                    if self._write_gen == gen and self._read_error_seq is not None:
+                        self._clear_read_error_locked()
             return (False, "", None)
 
         current_hash = self._calculate_hash(content_type, data)
@@ -291,6 +339,9 @@ class ClipboardManager:
             if self._write_gen != gen:
                 # OS 클립보드를 읽는 동안 set_clipboard_content 가 실행됨 → stale 읽기 폐기
                 return (False, "", None)
+
+            if self._read_error_seq is not None:
+                self._clear_read_error_locked()
 
             if current_hash != self._last_content_hash:
                 self._last_content_hash = current_hash
@@ -335,6 +386,37 @@ class ClipboardManager:
 # Windows 클립보드 핸들러
 # ---------------------------------------------------------------------------
 
+_WIN_STD_FORMAT_NAMES = {
+    1: "CF_TEXT",
+    2: "CF_BITMAP",
+    7: "CF_OEMTEXT",
+    8: "CF_DIB",
+    13: "CF_UNICODETEXT",
+    15: "CF_HDROP",
+    17: "CF_DIBV5",
+}
+
+_WIN_NAMED_FORMAT_ALIASES = {
+    "PNG": "PNG",
+    "Preferred DropEffect": "DropEffect",
+}
+
+
+def _extract_win_error_info(exc: Exception) -> Tuple[Optional[int], Optional[str]]:
+    """pywintypes.error / OSError 등에서 원시 Win32 오류코드와 API 함수명을 추출한다."""
+    winerr = getattr(exc, "winerror", None)
+    func = getattr(exc, "funcname", None)
+    args = getattr(exc, "args", ())
+    if winerr is None and len(args) >= 1 and isinstance(args[0], int):
+        winerr = args[0]
+    if func is None and len(args) >= 2 and isinstance(args[1], str):
+        func = args[1]
+    if isinstance(func, str):
+        # 공백·따옴표 없는 식별자만 유지(수집 서명 head 보존용)
+        func = "".join(ch for ch in func if ch.isalnum() or ch == "_") or None
+    return winerr, func
+
+
 class WindowsClipboard:
     """Windows 클립보드 핸들러 (win32clipboard 사용)"""
 
@@ -347,6 +429,7 @@ class WindowsClipboard:
         self.win32con = win32con
         self.time = time
         self._clipboard_open = False
+        self._last_read_failed = False
         self._max_retries = 5
         self._retry_delay = 0.1  # 100ms
 
@@ -409,10 +492,97 @@ class WindowsClipboard:
         finally:
             self._close_clipboard()
 
+    def _classify_owner_hwnd(self, hwnd: Any) -> Tuple[str, str]:
+        """GetClipboardOwner() 반환 HWND 를 none / self(우리 프로세스) / other / hwnd 로 분류."""
+        if not hwnd:
+            return ("none", "0")
+        try:
+            hwnd_int = int(hwnd)
+        except (TypeError, ValueError):
+            return ("hwnd", str(hwnd))
+        raw = f"0x{hwnd_int:x}"
+        pid: Optional[int] = None
+        pid_getter = getattr(self, "_get_window_pid", None)
+        if pid_getter is not None:
+            try:
+                pid = pid_getter(hwnd_int)
+            except Exception:
+                pid = None
+        else:
+            try:
+                import ctypes
+                if hasattr(ctypes, "windll"):
+                    pid_val = ctypes.c_ulong(0)
+                    ctypes.windll.user32.GetWindowThreadProcessId(
+                        ctypes.c_void_p(hwnd_int), ctypes.byref(pid_val)
+                    )
+                    if pid_val.value:
+                        pid = int(pid_val.value)
+            except Exception:
+                pid = None
+        if pid is not None:
+            return ("self" if pid == os.getpid() else "other", raw)
+        return ("hwnd", raw)
+
+    def _collect_clipboard_formats_diag(self) -> str:
+        """현재 열린 클립보드의 포맷 목록을 EnumClipboardFormats 로 요약한다."""
+        enum_fn = getattr(self.win32clipboard, "EnumClipboardFormats", None)
+        if enum_fn is None:
+            return "na"
+        name_fn = getattr(self.win32clipboard, "GetClipboardFormatName", None)
+        labels: List[str] = []
+        seen = set()
+        fmt = 0
+        try:
+            for _ in range(64):
+                fmt = enum_fn(fmt)
+                if not fmt or fmt in seen:
+                    break
+                seen.add(fmt)
+                label = _WIN_STD_FORMAT_NAMES.get(fmt)
+                if label is None and fmt >= 0xC000 and name_fn is not None:
+                    try:
+                        raw_name = name_fn(fmt)
+                        label = _WIN_NAMED_FORMAT_ALIASES.get(raw_name)
+                    except Exception:
+                        label = None
+                labels.append(label if label is not None else str(fmt))
+        except Exception as fmt_exc:
+            fmt_winerr, _ = _extract_win_error_info(fmt_exc)
+            if fmt_winerr is not None:
+                return f"err(winerr={fmt_winerr})"
+            return "err"
+        if not labels:
+            return "none"
+        if len(labels) > 8:
+            return ",".join(labels[:8]) + f"+{len(labels) - 8}"
+        return ",".join(labels)
+
+    def _format_clipboard_diag(self, exc: Exception) -> str:
+        """클립보드 읽기 실패 시 원시 오류코드·API·소유자·포맷 목록을 한 줄 진단으로 조합."""
+        winerr, func = _extract_win_error_info(exc)
+        parts = [f"winerr={winerr if winerr is not None else 'none'}"]
+        if func:
+            parts.append(f"func={func}")
+        owner_fn = getattr(self.win32clipboard, "GetClipboardOwner", None)
+        if owner_fn is None:
+            parts.append("owner=na")
+        else:
+            try:
+                owner_kind, owner_raw = self._classify_owner_hwnd(owner_fn())
+                parts.append(f"owner={owner_kind}({owner_raw})")
+            except Exception:
+                parts.append("owner=err")
+        parts.append(f"formats={self._collect_clipboard_formats_diag()}")
+        return " ".join(parts)
+
     def get_content(self) -> Tuple[str, Any]:
+        self._last_read_failed = False
         if not self._open_clipboard():
+            self._last_read_failed = True
             return ("empty", None)
 
+        hdrop_failed = False
         try:
             # 파일/폴더 확인 (CF_HDROP)
             CF_HDROP = 15
@@ -425,7 +595,9 @@ class WindowsClipboard:
                             _note_files_detected(self, files)
                             return ("files", files)
                 except Exception as e:
-                    logger.error(f"파일 클립보드 읽기 오류: {e}")
+                    hdrop_failed = True
+                    diag = self._format_clipboard_diag(e)
+                    logger.error(f"파일 클립보드 읽기 오류 [{diag}]: {e}", exc_info=True)
             _forget_files_detected(self)
 
             # 텍스트 확인
@@ -444,10 +616,13 @@ class WindowsClipboard:
                 if image:
                     return ("image", _image_to_png_bytes(image))
 
+            self._last_read_failed = hdrop_failed
             return ("empty", None)
 
         except Exception as e:
-            logger.error(f"클립보드 읽기 오류: {e}")
+            self._last_read_failed = True
+            diag = self._format_clipboard_diag(e)
+            logger.error(f"클립보드 읽기 오류 [{diag}]: {e}", exc_info=True)
             return ("empty", None)
         finally:
             self._close_clipboard()
