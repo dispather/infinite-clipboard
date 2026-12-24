@@ -443,13 +443,38 @@ def test_duplicate_peer_id_rejected_when_existing_connection_recently_spoke(capl
         with server.clients_lock:
             assert [i["name"] for i in server.clients.values()] == ["victim"]
         assert victim.connected
-        # 거부된 시도도 finally 에서 해제 콜백을 (빈 peer_id 로) 부른다 — 수정 전부터의 동작.
-        # 여기서 볼 것은 피해자 쪽 해제가 없다는 것뿐
-        assert "victim" not in disconnects, disconnects
+        # 거부된 시도는 연결된 적이 없으므로 해제 콜백도 없어야 한다(빈 peer_id 로 부르면
+        # main 이 «원본 미상» 인 진행 중 받기를 끊는다)
+        assert disconnects == [], disconnects
         assert not any("옛 연결 교체" in r.getMessage() for r in caplog.records)
     finally:
         attacker.stop()
         victim.stop()
+        server.stop()
+
+
+def test_registered_peer_is_reported_gone_when_the_ack_cannot_be_sent(monkeypatch):
+    """ACK 송신 전에 이미 clients 에 등록된다 — 송신이 실패해도 해제를 알려야 main 의 연결 수가
+    0 으로 돌아온다."""
+    port = _free_port()
+    gone = []
+    server = NetworkServer(port=port, auth_key="k", tailscale_trust=False, bind_address="127.0.0.1")
+    server.on_client_disconnected = lambda s, a, name, pid: gone.append((name, pid, len(server.clients)))
+
+    def _broken_ack(_hmac):
+        raise OSError("ACK 송신 실패")
+
+    monkeypatch.setattr(server.protocol, "create_handshake_ack", _broken_ack)
+    server.start()
+    peer_id = generate_peer_id()
+    client = NetworkClient(host="127.0.0.1", port=port, auth_key="k", device_name="dev", peer_id=peer_id)
+    client.reconnect_interval = 60  # 한 번만 시도
+    try:
+        client.start()
+        assert _wait_until(lambda: bool(gone), timeout=5.0)
+        assert gone == [("dev", peer_id, 0)]
+    finally:
+        client.stop()
         server.stop()
 
 
@@ -661,6 +686,38 @@ def test_wrong_key_first_attempt_sets_last_error_and_notifies_once():
     finally:
         client.stop()
         server.stop()
+
+
+def test_same_connect_failure_is_error_only_once_until_the_reason_changes(caplog):
+    """5초마다 재시도하는 동안 같은 사유를 매번 ERROR 로 남기면 로그가 잡음으로 덮인다
+    (2026-12 실측: 맥 로그 ERROR 3,169줄 중 3,039줄이 같은 사유 반복)."""
+    caplog.set_level(logging.DEBUG, logger="core.network")
+
+    def errors():
+        return [r.getMessage() for r in caplog.records
+                if r.levelno == logging.ERROR and "서버 연결 실패" in r.getMessage()]
+
+    def repeats():
+        return [r for r in caplog.records if "같은 사유 반복" in r.getMessage()]
+
+    port = _free_port()
+    client = NetworkClient(host="127.0.0.1", port=port, auth_key="k", device_name="dev")
+    client.reconnect_interval = 0.1
+    client.start()  # 서버 없음 → 연결 거부
+    server = None
+    try:
+        assert _wait_until(lambda: len(repeats()) >= 2, timeout=10.0)
+        assert len(errors()) == 1, errors()
+
+        server = NetworkServer(port=port, auth_key="other", tailscale_trust=False,
+                               bind_address="127.0.0.1")
+        server.start()  # 키 불일치 → 다른 사유
+        assert _wait_until(lambda: len(errors()) == 2, timeout=10.0), errors()
+        assert "ACK 헤더 수신 실패" in errors()[1]
+    finally:
+        client.stop()
+        if server:
+            server.stop()
 
 
 def test_successful_connect_clears_last_error():

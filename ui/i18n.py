@@ -193,6 +193,10 @@ STRINGS: dict[str, dict[str, str]] = {
 
         # main.py (_notify)
         "버전 불일치로 연결 실패": "Connection Failed: Version Mismatch",
+        "이미 실행 중이에요": "Already Running",
+        "Infinite Clipboard 는 트레이 아이콘에서 쓸 수 있어요": (
+            "Use Infinite Clipboard from its tray icon"
+        ),
         "받기 실패": "Receive Failed",
         "파일 받기": "Receive File",
         "받기 완료": "Received",

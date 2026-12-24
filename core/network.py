@@ -806,9 +806,12 @@ class NetworkServer:
             # main 의 peers.pop 이 새 연결의 등록을 지운다)
             if info is not None and info.get("evicted"):
                 logger.info(f"교체된 옛 연결 정리 완료: {client_name}")
-            elif self.on_client_disconnected:
+            elif info is not None and self.on_client_disconnected:
+                # 등록된 적 없는 접속(인증 실패·중복 거부)은 알리지 않는다 — 빈 peer_id 는
+                # main 에서 «원본 미상» fetch 와 같다고 판정된다. ACK 송신에 실패한 접속은
+                # 등록은 됐으므로 알린다(그래야 main 의 연결 수가 다시 맞는다).
                 try:
-                    self.on_client_disconnected(sock, address, client_name, client_peer_id)
+                    self.on_client_disconnected(sock, address, client_name, info["peer_id"])
                 except Exception as e:
                     logger.error(f"on_client_disconnected 콜백 오류: {e}")
 
@@ -997,6 +1000,7 @@ class NetworkClient:
         # UI 가 "왜 안 붙는지"를 보여줄 수 없었다 — 사유가 바뀔 때만(5초 재시도마다가
         # 아니라) on_error_changed 로 알린다.
         self.last_error: str = ""
+        self._connect_repeats = 0  # 같은 사유로 이어진 재시도 실패 횟수(첫 실패 제외)
 
         # 콜백 속성 (상위 계층에서 설정)
         self.on_connected: Optional[Callable] = None           # ()
@@ -1194,10 +1198,12 @@ class NetworkClient:
             # 다시 같은(또는 다른) hard break 가 나면 다시 1회 통지해야 하므로.
             self._last_notified_disconnect_reason = None
             self._set_last_error("")
+            repeats, self._connect_repeats = self._connect_repeats, 0
 
             logger.info(
                 f"서버 연결 성공 (HMAC v{PROTOCOL_VERSION}): {self.host}:{self.port} "
                 f"server_peer={self.server_peer_id[:8]}… my_peer={self.peer_id[:8]}…"
+                + (f" (같은 사유 재시도 {repeats}회 뒤)" if repeats else "")
             )
 
             # on_connected 콜백 호출
@@ -1208,9 +1214,16 @@ class NetworkClient:
                     logger.error(f"on_connected 콜백 오류: {e}")
 
         except Exception as e:
+            # 빈 메시지 예외(예: 일부 timeout)는 타입명으로 — last_error 의 "" 는 "오류 없음" 이다
+            error = str(e) or type(e).__name__
             # v2.1: 의식적 종료 중 connect 시도가 close 로 끊긴 경우 silent
-            if self.running:
-                logger.error(f"서버 연결 실패: {e}")
+            if self.running and error == self.last_error:
+                # 5초마다 재시도하므로 같은 사유가 이어지면 첫 1회만 ERROR
+                self._connect_repeats += 1
+                logger.debug(f"서버 연결 실패(같은 사유 반복 {self._connect_repeats}회): {error}")
+            elif self.running:
+                self._connect_repeats = 0
+                logger.error(f"서버 연결 실패: {error}")
             else:
                 logger.debug(f"종료 중 connect 정리: {e}")
             with self._conn_lock:
@@ -1226,8 +1239,7 @@ class NetworkClient:
             # 동일 사유는 1회만 통지.
             reason = str(e)
             if self.running:
-                # 빈 메시지 예외(예: 일부 timeout)는 타입명으로 — "" 는 "오류 없음" 이다
-                self._set_last_error(reason or type(e).__name__)
+                self._set_last_error(error)
             is_hard_break = "hard break" in reason or "version mismatch" in reason
             should_notify = was_connected or (
                 is_hard_break and reason != self._last_notified_disconnect_reason

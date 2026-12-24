@@ -70,6 +70,7 @@ from core.lazy_clipboard import (
 )
 from core.actionable_notify import get_actionable_notifier
 from core import updater
+from core.single_instance import InstanceLock
 from ui import window_guard
 from ui.i18n import get_language, t
 
@@ -260,6 +261,8 @@ HARD_PEEK_GRACE_SECONDS = 0.35
 # 소용량 파일/이미지(5MB 이하)는 등록 직후 grace 를 생략해 빠른 Ctrl+C→Ctrl+V 1회 성공 보장.
 # _NOTIFY_SIZE_THRESHOLD(10MB) 미만이라 OS 자동 peek 이 먼저 읽더라도 전송창 팝업/알림이 뜨지 않는다.
 SMALL_FILE_GRACE_BYPASS_BYTES = 5 * 1024 * 1024
+# 종료 정리가 이보다 오래 걸리면(어딘가 멈춤) 단일 실행 잠금을 먼저 놓는다
+STOP_LOCK_RELEASE_SECONDS = 10.0
 
 # Wayland(ext-data-control-v1)는 요청자 식별이 불가하고 대용량 전송 중 파이프 타임아웃
 # (BrokenPipeError / Errno 32) 및 포커스 peek 자동전송 위험이 크므로, 5 MiB 초과 또는 크기
@@ -306,6 +309,8 @@ class InfiniteClipboard:
         # 2026-09-29 자동 업데이트(core/updater.py): 앱 종료 «후» 실행할 설치 helper 명령.
         # 설정 재시작(_restart_requested)과 같은 자리 — main() 끝 — 에서 소비한다.
         self._post_exit = None
+        # 단일 실행 잠금(main() 이 채움) — stop() 이 정리를 마치고 놓는다
+        self.instance_lock = None
         self.update_available = None          # core.updater.UpdateInfo | None
         # "idle" | "downloading" — 중복 클릭 가드. idle 복귀의 소유자는 _prepare_update_and_exit
         self._update_phase = "idle"
@@ -535,6 +540,12 @@ class InfiniteClipboard:
                 return
             self._stopped = True
             self.running = False
+            if self.instance_lock is not None:
+                # 정리가 멈춰 프로세스가 남더라도 다음 실행까지 막지는 않게
+                release_timer = threading.Timer(
+                    STOP_LOCK_RELEASE_SECONDS, self.instance_lock.release)
+                release_timer.daemon = True
+                release_timer.start()
             with self._clip_write_lock:
                 self._pending_clip_write = None
             if self._error_service is not None:
@@ -562,6 +573,9 @@ class InfiniteClipboard:
                 self.server.stop()
             if self.client:
                 self.client.stop()
+            if self.instance_lock is not None:
+                # 서버 포트를 닫은 «뒤» — 먼저 놓으면 새로 뜬 앱이 포트를 못 연다
+                self.instance_lock.release()
             logger.info("Infinite Clipboard 종료")
 
     def _close_windows(self):
@@ -1904,7 +1918,7 @@ class InfiniteClipboard:
                 )
         if ok:
             # opt-in lazy paste — Ctrl+V 로 바로 가져옴. 알림 무음 (Gate S4).
-            logger.info(f"[offer] 수신·등록(OK, lazy-paste): offer={offer_id[:8]}…")
+            logger.info(f"[offer] 수신·등록(OK, lazy-paste): offer={offer_id[:8]}… peer={source_peer[:8]}…")
             if old_receivable:
                 self._save_transfer_state(force=True)  # 옛 받기 목록 비움 반영
                 # 받기 알림이 새로 뜨지 않으니(교체 없음) 옛 «받기» 알림은 직접 회수.
@@ -1924,7 +1938,7 @@ class InfiniteClipboard:
                     logger.debug(f"받기 모드 전환 중 lazy_provider 정리 무시된 오류: {e}")
             # 기본 경로 — 명시적 '받기' (알림 + 전송창 받기 행). 자동 전송 없음.
             self._add_receivable(offer)
-            logger.info(f"[offer] 수신(받기 모드): offer={offer_id[:8]}…")
+            logger.info(f"[offer] 수신(받기 모드): offer={offer_id[:8]}… peer={source_peer[:8]}…")
 
     def _fetch_timeout(self, total_size: int) -> float:
         """fetch 하드 타임아웃 (Rec 2). 크기 비례 + 하한/상한."""
@@ -3704,8 +3718,21 @@ class InfiniteClipboard:
 
 
 def _watch_config_for_restart(app, tray=None):
-    """설정 파일 변경 감지 → 앱 재시작 트리거 (데몬 스레드)"""
+    """설정 파일 변경 감지 → 앱 재시작 트리거 (데몬 스레드)
+
+    앱을 또 실행한 신호도 여기서 받는다. 두 번째 프로세스는 창 없이 바로 끝나므로 «이미 실행
+    중» 을 알린다. 더 새 버전이 실행됐으면(업데이트 설치 중 구버전을 먼저 다시 띄운 경우)
+    재시작해 디스크의 새 버전으로 바뀐다.
+    """
     from config import CONFIG_FILE
+    from version import __version__
+
+    def restart():
+        app._restart_requested = True
+        if tray:
+            tray.stop()
+        app.stop()
+
     try:
         last_mtime = CONFIG_FILE.stat().st_mtime if CONFIG_FILE.exists() else 0
     except OSError:
@@ -3713,15 +3740,23 @@ def _watch_config_for_restart(app, tray=None):
 
     while app.running:
         time.sleep(2)
+        started = app.instance_lock.take_second_start() if app.instance_lock else None
+        if started is not None:
+            theirs, ours = updater.parse_version(started), updater.parse_version(__version__)
+            if theirs and ours and theirs > ours:
+                logger.info(f"[단일 실행] 더 새 버전 v{started} 실행 감지 — 재시작")
+                restart()
+                break
+            app._notify(
+                t("이미 실행 중이에요", app._lang),
+                t("Infinite Clipboard 는 트레이 아이콘에서 쓸 수 있어요", app._lang),
+            )
         try:
             if CONFIG_FILE.exists():
                 current_mtime = CONFIG_FILE.stat().st_mtime
                 if current_mtime > last_mtime:
                     logger.info("[설정] 변경 감지, 재시작 예약")
-                    app._restart_requested = True
-                    if tray:
-                        tray.stop()
-                    app.stop()
+                    restart()
                     break
         except OSError:
             pass
@@ -3964,6 +3999,14 @@ def main():
         _run_window_only(args.window)
         return
 
+    # 같은 설정으로 앱이 두 개 뜨면 둘이 같은 peer_id 로 서버에 붙으려 해 하나가 계속
+    # 거부된다(core/single_instance.py). 설정 로드·네트워크 시작보다 먼저 막는다.
+    instance_lock = InstanceLock()
+    if not instance_lock.acquire():
+        logger.info("이미 실행 중 — 이 프로세스는 종료합니다")
+        instance_lock.signal_second_start(__version__)
+        return
+
     # 설정 로드
     config = load_config()
     # C3/C4: tray 가 생기기 전에 발생한 시작 경고(설정 손상/서버 바인드 실패)를
@@ -3987,6 +4030,7 @@ def main():
 
     # 앱 시작
     app = InfiniteClipboard(config)
+    app.instance_lock = instance_lock
     app.start()
     if app._startup_error:
         startup_warnings.append(app._startup_error)
