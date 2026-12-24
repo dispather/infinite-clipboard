@@ -130,3 +130,20 @@ def test_completion_without_any_file_wakes_the_waiting_fetch(tmp_path):
 
     assert done.is_set()
     assert (app._active_fetch["fail"], app._active_fetch["paths"]) == (FETCH_FAIL_ERROR, None)
+
+
+def test_copy_over_the_size_limit_tells_the_user_and_sends_nothing(tmp_path):
+    app = _make_app()
+    app._lang = "ko"
+    app.file_manager.max_file_size = 4
+    src = tmp_path / "big.bin"
+    src.write_bytes(b"over the limit")
+    shown, sent = [], []
+    app._notify = lambda title, message: shown.append((title, message))
+    app._send_raw_msg = lambda raw: sent.append(raw)
+
+    assert app._announce_offer([str(src)]) is None
+
+    assert shown == [("너무 커서 공유하지 않았어요",
+                      "한 번에 10 GB 까지 공유할 수 있어요 — 나눠서 복사해 주세요")]
+    assert sent == []

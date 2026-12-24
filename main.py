@@ -1642,6 +1642,12 @@ class InfiniteClipboard:
             metadata = self.file_manager.collect_metadata(file_paths)
         except TransferSizeExceeded as e:
             logger.warning(f"offer 메타데이터 수집 거절: {e}")
+            # 알리지 않으면 다른 PC 에 아무것도 안 오는 까닭을 몰라 복사를 되풀이하게 된다
+            self._notify(
+                t("너무 커서 공유하지 않았어요", self._lang),
+                t("한 번에 {limit} GB 까지 공유할 수 있어요 — 나눠서 복사해 주세요", self._lang)
+                .format(limit=self.config.max_file_size_gb),
+            )
             return None
         except Exception as e:
             logger.error(f"offer 메타데이터 수집 오류: {e}")

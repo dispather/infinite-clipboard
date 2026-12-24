@@ -197,6 +197,10 @@ STRINGS: dict[str, dict[str, str]] = {
         "Infinite Clipboard 는 트레이 아이콘에서 쓸 수 있어요": (
             "Use Infinite Clipboard from its tray icon"
         ),
+        "너무 커서 공유하지 않았어요": "Too Large to Share",
+        "한 번에 {limit} GB 까지 공유할 수 있어요 — 나눠서 복사해 주세요": (
+            "You can share up to {limit} GB at a time. Copy it in smaller parts"
+        ),
         "받기 실패": "Receive Failed",
         "파일 받기": "Receive File",
         "받기 완료": "Received",
