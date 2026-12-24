@@ -98,11 +98,11 @@ def test_unopenable_lock_file_runs_without_guard(tmp_path):
 
 def test_second_start_signal_is_taken_once_and_stale_one_is_dropped(tmp_path):
     running, second = InstanceLock(tmp_path), InstanceLock(tmp_path)
-    second.signal_second_start("3.0.1")  # 지난 실행이 남긴 신호
+    second.signal_second_start("3.0.1", "/opt/app")  # 지난 실행이 남긴 신호
     assert running.acquire(0) is True
     assert running.take_second_start() is None
-    second.signal_second_start("3.0.2")
-    assert running.take_second_start() == "3.0.2"
+    second.signal_second_start("3.0.2", "/opt/app")
+    assert running.take_second_start() == ("3.0.2", "/opt/app")
     assert running.take_second_start() is None
     assert [p.name for p in tmp_path.iterdir()] == ["app.lock"]  # 임시 파일을 남기지 않는다
     running.release()
@@ -119,18 +119,25 @@ def test_main_exits_without_starting_the_app_when_already_running(holder, tmp_pa
     monkeypatch.setattr(main, "load_config", lambda: pytest.fail("설정을 읽기 전에 끝나야 한다"))
     monkeypatch.setattr(main, "InfiniteClipboard", lambda c: pytest.fail("앱이 시작됨"))
     main.main()
-    assert InstanceLock(tmp_path).take_second_start() == __version__
+    assert InstanceLock(tmp_path).take_second_start() == (__version__, main._program_path())
 
 
-@pytest.mark.parametrize("started,shown,restarted", [
-    (__version__, ["이미 실행 중이에요"], False),
-    ("0.0.1", ["이미 실행 중이에요"], False),
-    ("999.0.0", [], True),  # 업데이트 설치 중 구버전을 먼저 다시 띄운 경우 — 새 버전에 자리를 넘긴다
+_SAME = main._program_path()
+
+
+@pytest.mark.parametrize("version,program,shown,restarted", [
+    (__version__, _SAME, ["이미 실행 중이에요"], False),
+    ("0.0.1", _SAME, ["이미 실행 중이에요"], False),
+    ("999.0.0", _SAME, [], True),  # 업데이트 설치 중 구버전을 먼저 다시 띄운 경우
+    # 다른 경로의 새 버전 — 재시작해도 옛 버전이 다시 뜰 뿐이라 끊지 않고 알리기만 한다
+    ("999.0.0", "/another/copy", ["이미 실행 중이에요"], False),
 ])
-def test_running_app_reacts_to_a_second_start(tmp_path, monkeypatch, started, shown, restarted):
+def test_running_app_reacts_to_a_second_start(
+    tmp_path, monkeypatch, version, program, shown, restarted,
+):
     lock = InstanceLock(tmp_path)
     assert lock.acquire(0) is True
-    lock.signal_second_start(started)
+    lock.signal_second_start(version, program)
 
     class App:
         running = True

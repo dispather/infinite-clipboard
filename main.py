@@ -2082,7 +2082,7 @@ class InfiniteClipboard:
             if af is None or af.get("transfer_id") != transfer_id:
                 return False
             if fail is not None:
-                af["fail"] = fail
+                af["fail"] = af.get("fail") or fail  # 먼저 온 사유가 더 구체적이다
             else:
                 af["paths"] = paths
             af["event"].set()
@@ -2144,6 +2144,15 @@ class InfiniteClipboard:
             try:
                 metadata = offer["metadata"]
                 file_paths = offer["file_paths"]
+                # 앞 전송이 끝나길 기다리는 사이 새 복사가 이미지 스냅샷을 지웠을 수 있다
+                # (_cleanup_offer_image 도 이 락을 잡는다). 그대로 보내면 파일 없이 «완료» 만
+                # 가서 수신측이 시간 초과까지 기다린다 — 즉시 실패를 알린다.
+                if not all(os.path.exists(p) for p in file_paths):
+                    # 이미지 스냅샷은 새 복사로 교체될 때만 지워진다
+                    reason = FETCH_FAIL_SUPERSEDED if offer.get("_image_temp") else FETCH_FAIL_MISSING
+                    logger.info(f"[fetch] 대기 중 원본이 사라짐: offer={offer_id[:8]}… reason={reason}")
+                    self._send_fetch_fail(offer_id, reason, requester)
+                    return
                 # 수신측 pending 등록용 FILE_READY (targeted, receiver_peer 동봉)
                 ready = metadata.to_dict()
                 ready["receiver_peer"] = requester
@@ -3213,6 +3222,10 @@ class InfiniteClipboard:
                         f"[보안] 대응하는 fetch 없이 TRANSFER_COMPLETE 수신 — "
                         f"clipboard 미설정 (transfer={transfer_id})"
                     )
+            else:
+                # 파일 없이 «완료» 만 온 경우(보내는 쪽이 원본을 잃음) — 시간 초과까지
+                # 붙여넣기를 붙잡지 않게 바로 실패로 끝낸다
+                self._signal_fetch(transfer_id, fail=FETCH_FAIL_ERROR)
         finally:
             # 예외 발생 시에도 반드시 정리
             self.checkpoint_manager.delete(transfer_id)
@@ -3717,12 +3730,18 @@ class InfiniteClipboard:
             return self.connected
 
 
+def _program_path() -> str:
+    """재시작하면 다시 실행될 앱의 경로 — 같은 설치본인지 비교하는 용도."""
+    return os.path.realpath(sys.executable if getattr(sys, "frozen", False) else __file__)
+
+
 def _watch_config_for_restart(app, tray=None):
     """설정 파일 변경 감지 → 앱 재시작 트리거 (데몬 스레드)
 
     앱을 또 실행한 신호도 여기서 받는다. 두 번째 프로세스는 창 없이 바로 끝나므로 «이미 실행
-    중» 을 알린다. 더 새 버전이 실행됐으면(업데이트 설치 중 구버전을 먼저 다시 띄운 경우)
-    재시작해 디스크의 새 버전으로 바뀐다.
+    중» 을 알린다. 같은 설치본이 더 새 버전으로 실행됐으면(업데이트 설치 중 구버전을 먼저
+    다시 띄운 경우) 재시작해 디스크의 새 버전으로 바뀐다. 다른 경로의 앱이면 재시작해도
+    자기 버전이 다시 뜰 뿐이라 알리기만 한다.
     """
     from config import CONFIG_FILE
     from version import __version__
@@ -3742,9 +3761,10 @@ def _watch_config_for_restart(app, tray=None):
         time.sleep(2)
         started = app.instance_lock.take_second_start() if app.instance_lock else None
         if started is not None:
-            theirs, ours = updater.parse_version(started), updater.parse_version(__version__)
-            if theirs and ours and theirs > ours:
-                logger.info(f"[단일 실행] 더 새 버전 v{started} 실행 감지 — 재시작")
+            version, program = started
+            theirs, ours = updater.parse_version(version), updater.parse_version(__version__)
+            if theirs and ours and theirs > ours and program == _program_path():
+                logger.info(f"[단일 실행] 더 새 버전 v{version} 실행 감지 — 재시작")
                 restart()
                 break
             app._notify(
@@ -4004,7 +4024,7 @@ def main():
     instance_lock = InstanceLock()
     if not instance_lock.acquire():
         logger.info("이미 실행 중 — 이 프로세스는 종료합니다")
-        instance_lock.signal_second_start(__version__)
+        instance_lock.signal_second_start(__version__, _program_path())
         return
 
     # 설정 로드

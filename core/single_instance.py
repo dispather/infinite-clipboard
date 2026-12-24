@@ -18,7 +18,7 @@ import logging
 import os
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -108,20 +108,21 @@ class InstanceLock:
             logger.debug(f"[단일 실행] 잠금 해제 실패(닫을 때 OS 가 푼다): {e}")
         f.close()
 
-    def signal_second_start(self, version: str) -> None:
-        """[두 번째 프로세스] 이미 떠 있는 앱에게 «이 버전이 또 실행됐다» 를 알린다."""
+    def signal_second_start(self, version: str, program: str) -> None:
+        """[두 번째 프로세스] 이미 떠 있는 앱에게 «이 버전·이 실행 파일이 또 떴다» 를 알린다."""
         tmp = self._signal_path.with_name(f"{_SIGNAL_NAME}.{os.getpid()}")
         try:
-            tmp.write_text(version, encoding="utf-8")
+            tmp.write_text(f"{version}\n{program}", encoding="utf-8")
             os.replace(tmp, self._signal_path)  # 반쯤 쓴 내용을 읽지 않게
         except OSError as e:
             logger.debug(f"[단일 실행] 신호 파일 쓰기 실패: {e}")
 
-    def take_second_start(self) -> Optional[str]:
-        """[먼저 뜬 앱] 두 번째 실행 신호가 있었으면 지우고 그 버전을, 없으면 None."""
+    def take_second_start(self) -> Optional[Tuple[str, str]]:
+        """[먼저 뜬 앱] 두 번째 실행 신호가 있었으면 지우고 (버전, 실행 파일)을, 없으면 None."""
         try:
-            version = self._signal_path.read_text(encoding="utf-8", errors="replace").strip()
+            text = self._signal_path.read_text(encoding="utf-8", errors="replace")
             self._signal_path.unlink()
-            return version
         except OSError:
             return None
+        version, _, program = text.partition("\n")
+        return version.strip(), program.strip()

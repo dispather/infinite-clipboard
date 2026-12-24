@@ -10,8 +10,13 @@
 import threading
 import time
 
+import pytest
+
 from config import AppConfig
-from core.protocol import generate_peer_id
+from core.protocol import (
+    FETCH_FAIL_ERROR, FETCH_FAIL_MISSING, FETCH_FAIL_SUPERSEDED, MSG_TRANSFER_COMPLETE,
+    generate_peer_id,
+)
 from main import InfiniteClipboard
 
 
@@ -71,3 +76,57 @@ def test_cleanup_offer_image_handles_already_missing_file(tmp_path):
             "offer_id": "z", "kind": "image", "_image_temp": str(missing),
         }
     app._cleanup_offer_image()  # OSError(FileNotFoundError) 를 삼켜야 함
+
+
+@pytest.mark.parametrize("kind,reason", [
+    ("image", FETCH_FAIL_SUPERSEDED), ("file", FETCH_FAIL_MISSING),
+])
+def test_fetch_fails_at_once_when_the_source_vanished_while_waiting(tmp_path, kind, reason):
+    """2026-12-08 실기: 앞 전송을 기다리는 사이 새 복사가 이미지 스냅샷을 지우면, 파일 없이
+    «완료» 만 보내 수신측이 30초 뒤에야 시간 초과로 끝났다. 바로 실패를 알려야 한다."""
+    app = _make_app()
+    src = tmp_path / "snap.png"
+    src.write_bytes(b"fake png bytes")
+    offer = {
+        "kind": kind, "created_at": time.time(), "file_paths": [str(src)],
+        "metadata": app.file_manager.collect_metadata([str(src)]),
+    }
+    offer["offer_id"] = offer["metadata"].transfer_id
+    if kind == "image":
+        offer["_image_temp"] = str(src)
+    app.current_offer = offer
+    sent, failed = [], []
+    app._send_msg_to = lambda msg_type, data, peer: sent.append(msg_type)
+    app._send_raw_to = lambda raw, peer: True
+    app._send_fetch_fail = lambda offer_id, why, peer: failed.append((offer_id, why, peer))
+    requester = generate_peer_id()
+
+    with app._outgoing_fetch_lock:  # 앞 전송이 진행 중
+        app._handle_clip_fetch({"offer_id": offer["offer_id"], "requester_peer": requester})
+        src.unlink()
+    deadline = time.time() + 5
+    while not failed and MSG_TRANSFER_COMPLETE not in sent and time.time() < deadline:
+        time.sleep(0.02)
+    assert failed == [(offer["offer_id"], reason, requester)]
+    assert sent == []
+
+
+def test_completion_without_any_file_wakes_the_waiting_fetch(tmp_path):
+    """받는 쪽도 파일 없는 «완료» 를 실패로 끝낸다 — 구버전 원본이 보내도 시간 초과까지
+    붙여넣기를 붙잡지 않는다."""
+    app = _make_app()
+    app._staging_dir = lambda: tmp_path
+    src = tmp_path / "snap.png"
+    src.write_bytes(b"fake png bytes")
+    metadata = app.file_manager.collect_metadata([str(src)])
+    done = threading.Event()
+    app._active_fetch = {
+        "offer_id": metadata.transfer_id, "transfer_id": metadata.transfer_id,
+        "event": done, "paths": None, "fail": None,
+    }
+    app.pending_transfers[metadata.transfer_id] = metadata
+
+    app._handle_transfer_complete({"transfer_id": metadata.transfer_id})
+
+    assert done.is_set()
+    assert (app._active_fetch["fail"], app._active_fetch["paths"]) == (FETCH_FAIL_ERROR, None)
