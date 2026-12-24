@@ -37,6 +37,7 @@ def _bare_provider(modname, clsname, ran):
         p._hwnd_ready = threading.Event()
         p._hwnd_ready.set()
         p._hwnd = None  # PostMessage 생략(테스트에선 아래 drain 을 직접 부른다)
+        p._in_register = False
 
     def fake_register(offer, cb):
         ran.append(offer["offer_id"])

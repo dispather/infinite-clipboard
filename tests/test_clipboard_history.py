@@ -237,6 +237,7 @@ def test_files_history_stores_file_names_and_preview(tmp_path, monkeypatch):
     assert e2["preview"] == "doc.pdf"
     assert e2["file_names"] == ["doc.pdf"]
 
+    app._lang = "ko"  # 기본값은 OS 언어라 영어 CI 에서 문구가 달라진다
     many = [f"/tmp/dir/f{i}.txt" for i in range(7)]
     app._add_to_history("files", many)
     e3 = app.clipboard_history[0]
