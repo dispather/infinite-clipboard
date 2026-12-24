@@ -54,6 +54,9 @@ skills-lock.json
 /docs/plans/
 /docs/reference/
 /docs/reviews/
+# 레포 간 왕복 문서·내부 조사 — 로컬 전용(공개 저장소 미공개, git add -f 금지)
+/docs/audit/
+/docs/research/
 
 # Serena agent local state
 .serena/
