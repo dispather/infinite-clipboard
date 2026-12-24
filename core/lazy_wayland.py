@@ -22,12 +22,12 @@ ext-data-control-v1 은 클립보드 매니저용 프로토콜이라 일반 wl_d
 큐(_pending)에 넣고, 이벤트 스레드가 그것을 집어 data source 생성 + set_selection 한다
 (결과는 Event 로 동기 반환).
 
-── fetch 동기성 (Rec 2) ────────────────────────────────────────────────
-`send` 핸들러 안에서 fetch_callback 을 동기 호출하므로 그동안 이벤트 dispatch 가
-블록된다 (스파이크 §5-2 가 경고한 더블홉 hang 위험 지점). fetch 가 예외/타임아웃이면
-빈 바이트를 fd 로 내주고 → 붙여넣는 앱은 빈 결과 → main 이 받기 fallback 으로 우회.
-대용량 fd write 도 reader(paste 앱)가 드레인할 때까지 이 스레드를 블록한다(파이프
-backpressure) — provider 별 블로킹 한계는 실측·문서화 대상 (Task 5 step 4/6).
+── fetch 는 이벤트 스레드 밖에서 ───────────────────────────────────────
+`send` 이벤트마다 작업 스레드(`_serve_send`)가 fetch_callback 을 부르고 fd 에 쓴다.
+이벤트 스레드에서 기다리면 그동안 등록이 막히고, 등록을 기다리는 네트워크 수신 스레드가
+fetch 청크를 못 읽어 교착한다(함정 #46). 같은 offer 를 여러 요청이 동시에 읽어도 fetch 는
+1회다(`_fetch_lock` + 캐시). fetch 가 예외/타임아웃이면 빈 바이트를 내주고 → 붙여넣는 앱은
+빈 결과 → main 이 받기 fallback 으로 우회.
 
 규칙 #1: UI 무관. 규칙 #9: stop() 은 종료 race 를 silent 처리.
 """
@@ -83,6 +83,7 @@ class WaylandLazyProvider(LazyClipboardProvider):
         self._offer: Optional[dict] = None
         self._fetch_cb: Optional[FetchCallback] = None
         self._cache: Optional[FetchedContent] = None
+        self._fetch_lock = threading.Lock()  # 동시에 들어온 send 들의 fetch 직렬화
         # register_offer 커맨드 큐 (메인 → 이벤트 스레드): (offer, cb, done_event, result)
         self._pending = None
         self._source = None  # 현재 ext_data_control_source_v1 (이벤트 스레드 소유)
@@ -269,12 +270,13 @@ class WaylandLazyProvider(LazyClipboardProvider):
         except Exception:
             pass  # 규칙 #9
 
-    def _serialized_for_mime(self, mime: str) -> Optional[bytes]:
-        """요청 mime 에 맞는 바이트 생성 (fetch 1회 캐시). 미지원/실패 시 None."""
+    def _cached_for(self, offer: dict) -> Optional[FetchedContent]:
         with self._lock:
-            offer = self._offer
-            cb = self._fetch_cb
-            cache = self._cache
+            return self._cache if self._offer is offer else None
+
+    def _serialized_for_mime(self, mime: str, offer: Optional[dict],
+                             cb: Optional[FetchCallback]) -> Optional[bytes]:
+        """요청 mime 에 맞는 바이트 생성 (fetch 1회 캐시). 미지원/실패 시 None."""
         if offer is None or cb is None:
             return None
         # KDE privacy 힌트는 fetch 없이 상수로 응답 — Klipper 가 이걸 읽고 데이터 mime 은
@@ -283,17 +285,23 @@ class WaylandLazyProvider(LazyClipboardProvider):
             return _KDE_PW_HINT_VALUE
         kind = offer.get("kind")
 
+        cache = self._cached_for(offer)
         if cache is None:
-            # fetch 는 lock 밖에서 (네트워크 — clear() 를 막지 않도록)
-            try:
-                fetched = cb(offer.get("offer_id"))
-            except Exception as e:
-                log_fetch_exception(logger, "Wayland", "빈 결과", e)
-                return None
-            with self._lock:
-                if self._offer is offer:  # fetch 도중 supersede 안 됐으면 캐시
-                    self._cache = fetched
-            cache = fetched
+            # fetch 는 _lock 밖에서 (네트워크 — clear() 를 막지 않도록)
+            with self._fetch_lock:
+                with self._lock:
+                    if self._offer is not offer:
+                        return None  # 기다리는 사이 대체·해제됨 — 옛 offer 를 받으러 가지 않는다
+                    cache = self._cache  # 앞선 send 가 방금 받아 뒀으면 재사용
+                if cache is None:
+                    try:
+                        cache = cb(offer.get("offer_id"))
+                    except Exception as e:
+                        log_fetch_exception(logger, "Wayland", "빈 결과", e)
+                        return None
+                    with self._lock:
+                        if self._offer is offer:  # fetch 도중 supersede 안 됐으면 캐시
+                            self._cache = cache
 
         if not isinstance(cache, FetchedContent):
             return None
@@ -311,12 +319,28 @@ class WaylandLazyProvider(LazyClipboardProvider):
         # 진단(3.0.2): send(=누군가 selection 을 읽음) 발생. Wayland 데이터 컨트롤
         # 프로토콜은 요청자 식별 정보를 안 줘서 시각·mime 만 기록 (X11/Windows 는 식별 가능).
         logger.debug(f"[lazy-diag] wayland send: our_pid={os.getpid()} mime={mime} (요청자 식별 불가)")
-        # ← paste 시점에 컴포지터가 호출 (이벤트 스레드 안에서 동기). fetch→fd write.
+        # paste 시점에 컴포지터가 이벤트 스레드에서 부른다. fetch 는 그 스레드에서 기다리지
+        # 않는다: 등록(_do_register)의 roundtrip 도중에도 불리는데, 그때 register_offer 를
+        # 부른 네트워크 수신 스레드는 등록이 끝나길 기다리는 중이라 fetch 가 기다리는 청크를
+        # 읽을 스레드가 없다(2026-12 실측 48회 — 2초·12초 멈춘 뒤 받기 모드로 샘, 함정 #46).
+        # fd 쓰기는 Display 와 무관해 다른 스레드에서 해도 된다.
+        with self._lock:
+            offer, cb = self._offer, self._fetch_cb
+        if mime == _MIME_KDE_PW_HINT:
+            self._serve_send(mime, fd, offer, cb)  # 상수 응답
+            return
+        threading.Thread(
+            target=self._serve_send, args=(mime, fd, offer, cb),
+            name="wayland-lazy-send", daemon=True,
+        ).start()
+
+    def _serve_send(self, mime, fd, offer, cb) -> None:
+        """send 요청 1건에 답한다 — fetch 한 데이터를 fd 에 쓰고 닫는다."""
         # 실패/미지원이면 빈 바이트를 내주고 fd 를 닫는다 → 붙여넣는 앱은 빈 결과
         # → main 이 받기 fallback 으로 우회 (Wayland 는 X11 처럼 요청 거부가 없으므로
         #    "빈 데이터 + close" 가 graceful 동치).
         try:
-            data = self._serialized_for_mime(mime)
+            data = self._serialized_for_mime(mime, offer, cb)
             if data is None:
                 data = b""
             with os.fdopen(fd, "wb") as f:
