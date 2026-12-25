@@ -218,6 +218,12 @@ STRINGS: dict[str, dict[str, str]] = {
         "{name} — {message} (재시도 가능)": "{name} — {message} (retryable)",
         "{name} — {message}": "{name} — {message}",
         "{name} — {saved}개 → {dest_dir}": "{name} — {saved} item(s) → {dest_dir}",
+        "{name} — 클립보드에 넣고 {dest_dir} 에도 저장함": (
+            "{name} — copied to clipboard and saved to {dest_dir}"
+        ),
+        "{name} — 새로 저장한 파일 없음, 기존 파일 유지 ({dest_dir})": (
+            "{name} — nothing new saved, existing files kept ({dest_dir})"
+        ),
         "{names} — 기존 파일 유지됨 (교체 안 됨, 사용 중이거나 권한 문제)": (
             "{names} — existing files kept (not replaced; in use or permission issue)"
         ),

@@ -377,6 +377,10 @@ class InfiniteClipboard:
         self._outgoing_fetch_lock = threading.Lock()
         # [receiver 측] 등록한 offer 들 {offer_id: offer dict}. paste 시 fetch 에 사용.
         self.received_offers = {}
+        # [receiver 측] «받기» 로 클립보드에 넣은 이미지의 픽셀 해시·시각 — 모니터가 이를
+        # 새 로컬 복사로 보고 되돌려 보내는 것을 막는다 (_offer_lock 으로 보호)
+        self._applied_image_hashes = frozenset()
+        self._applied_image_at = 0.0
         # [receiver 측] S4 받기 fallback — lazy 미지원/등록 실패 offer {offer_id: info}.
         # 사용자가 전송창 "받기" 버튼으로 download_path 에 수동 수신. _offer_lock 으로 보호.
         self.receivable_offers = {}
@@ -1270,6 +1274,56 @@ class InfiniteClipboard:
             logger.info(f"[클립보드] 수동 다시 보내기 완료: {content_type}")
         return ok
 
+    def _apply_received_clipboard(self, content_type, content) -> bool:
+        """원격에서 받은 내용을 로컬 클립보드에 넣는다 (텍스트 수신·이미지 «받기» 공용).
+
+        가장 최근 요청만 반영하고, 쓰기에 실패하면 백그라운드에서 짧게 재시도한다.
+        Returns: 지금 바로 들어갔으면 True (재시도로 넘겼거나 더 새 수신에 밀리면 False).
+        """
+        with self._clip_write_lock:
+            self._clip_write_seq += 1
+            seq = self._clip_write_seq
+            self._pending_clip_write = None
+            apply_lock = getattr(self, "_clip_apply_lock", None)
+            if apply_lock is None:
+                apply_lock = threading.Lock()
+                self._clip_apply_lock = apply_lock
+
+        ok = False
+        with apply_lock:
+            with self._clip_write_lock:
+                superseded = self._clip_write_seq != seq
+            if not superseded:
+                # 원격 내용 반영 전 기존 lazy file/image 클립보드 소유권 해제
+                if self.lazy_provider is not None:
+                    try:
+                        if self.lazy_provider.owns_clipboard():
+                            self.lazy_provider.clear()
+                    except Exception as e:
+                        logger.debug(f"lazy_provider 정리 중 무시된 오류: {e}")
+
+                ok = self.clipboard.set_clipboard_content(content_type, content)
+                if not ok and self.running:
+                    with self._clip_write_lock:
+                        if self._clip_write_seq == seq:
+                            logger.info(
+                                f"[클립보드] 수신 즉시 적용 보류 — 백그라운드 재시도 시작 ({content_type})"
+                            )
+                            self._pending_clip_write = {
+                                "seq": seq,
+                                "content_type": content_type,
+                                "content": content,
+                                "deadline": time.monotonic() + CLIP_WRITE_RETRY_WINDOW_SECONDS,
+                            }
+                            if not self._clip_retry_worker_alive:
+                                self._clip_retry_worker_alive = True
+                                threading.Thread(
+                                    target=self._retry_clipboard_write_loop,
+                                    daemon=True,
+                                    name="ic-clip-write-retry",
+                                ).start()
+        return ok
+
     def _handle_clipboard_received(self, data):
         """수신된 클립보드 데이터 처리"""
         if not data:
@@ -1280,47 +1334,7 @@ class InfiniteClipboard:
 
         if content_type and content is not None:
             logger.info(f"[클립보드] 수신: {content_type}")
-            with self._clip_write_lock:
-                self._clip_write_seq += 1
-                seq = self._clip_write_seq
-                self._pending_clip_write = None
-                apply_lock = getattr(self, "_clip_apply_lock", None)
-                if apply_lock is None:
-                    apply_lock = threading.Lock()
-                    self._clip_apply_lock = apply_lock
-
-            with apply_lock:
-                with self._clip_write_lock:
-                    superseded = self._clip_write_seq != seq
-                if not superseded:
-                    # 원격 텍스트 반영 전 기존 lazy file/image 클립보드 소유권 해제
-                    if self.lazy_provider is not None:
-                        try:
-                            if self.lazy_provider.owns_clipboard():
-                                self.lazy_provider.clear()
-                        except Exception as e:
-                            logger.debug(f"lazy_provider 정리 중 무시된 오류: {e}")
-
-                    ok = self.clipboard.set_clipboard_content(content_type, content)
-                    if not ok and self.running:
-                        with self._clip_write_lock:
-                            if self._clip_write_seq == seq:
-                                logger.info(
-                                    f"[클립보드] 수신 즉시 적용 보류 — 백그라운드 재시도 시작 ({content_type})"
-                                )
-                                self._pending_clip_write = {
-                                    "seq": seq,
-                                    "content_type": content_type,
-                                    "content": content,
-                                    "deadline": time.monotonic() + CLIP_WRITE_RETRY_WINDOW_SECONDS,
-                                }
-                                if not self._clip_retry_worker_alive:
-                                    self._clip_retry_worker_alive = True
-                                    threading.Thread(
-                                        target=self._retry_clipboard_write_loop,
-                                        daemon=True,
-                                        name="ic-clip-write-retry",
-                                    ).start()
+            self._apply_received_clipboard(content_type, content)
 
             # _pending_clip_write 등록 이후에 히스토리 저장 — 저장 중 모니터가 옛 클립보드를 역발신하지 않게
             self._add_to_history(content_type, content)
@@ -1734,6 +1748,10 @@ class InfiniteClipboard:
                             "[offer] 방금 수신한 원격 이미지와 동일 픽셀 감지 — 반사 offer 생략"
                         )
                         return None
+                if (img_hash in self._applied_image_hashes
+                        and (now - self._applied_image_at) < OFFER_ECHO_SUPPRESS_SECONDS):
+                    logger.info("[offer] «받기» 로 넣은 이미지 감지 — 반사 offer 생략")
+                    return None
                 prev = self.current_offer
                 if (prev and prev.get("kind") == CLIP_OFFER_KIND_IMAGE
                         and prev.get("_content_sig") == img_hash
@@ -2550,6 +2568,8 @@ class InfiniteClipboard:
     def _receive_offer(self, offer_id) -> None:
         """[받기 버튼] offer 를 fetch 해 download_path 에 저장 (provider 무관 수동 수신).
 
+        이미지는 저장하면서 로컬 클립보드에도 넣는다(바로 붙여넣기용).
+
         알림의 "받기" 액션 버튼과 전송 창의 "받기" 버튼은 서로 다른 트리거라
         (하나는 이 프로세스 내 콜백, 하나는 별도 프로세스의 IPC 폴링) 같은
         offer 를 동시에 겨냥할 수 있다 — 사용자가 알림과 전송 창을 둘 다 보고
@@ -2566,6 +2586,52 @@ class InfiniteClipboard:
         finally:
             with self._offer_lock:
                 self._receiving_offer_ids.discard(offer_id)
+
+    @staticmethod
+    def _save_received_image(dest_dir, png_bytes: bytes) -> Path:
+        """«받기» 로 받은 이미지를 새 파일로 저장한다 (기존 파일은 덮어쓰지 않음).
+
+        보낸 쪽 이름은 늘 clipboard.png 라 그대로 쓰면 매번 충돌한다 — 받은 시각을 붙인다.
+        """
+        stem = time.strftime("clipboard_%Y%m%d_%H%M%S")
+        n = 0
+        while True:
+            target = Path(dest_dir) / (f"{stem} ({n}).png" if n else f"{stem}.png")
+            try:
+                f = open(target, "xb")
+            except FileExistsError:
+                n += 1
+                continue
+            try:
+                with f:
+                    f.write(png_bytes)
+            except OSError:
+                target.unlink(missing_ok=True)
+                raise
+            return target
+
+    def _put_received_image_on_clipboard(self, png_bytes: bytes) -> bool:
+        """«받기» 로 받은 이미지를 로컬 클립보드에 넣는다. 바로 들어갔으면 True."""
+        hashes = {_canonical_image_hash(png_bytes)}
+        try:
+            # Windows 는 투명 이미지를 흰 배경에 합성해 넣는다 — 되읽은 픽셀도 같은 것으로 본다
+            from PIL import Image
+
+            with Image.open(io.BytesIO(png_bytes)) as img:
+                rgba = img.convert("RGBA")
+            if rgba.getextrema()[3][0] < 255:
+                flat = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+                flat.alpha_composite(rgba)
+                buf = io.BytesIO()
+                flat.save(buf, "PNG")
+                hashes.add(_canonical_image_hash(buf.getvalue()))
+        except Exception as e:
+            logger.debug(f"[받기] 이미지 합성 해시 생략: {e}")
+        with self._offer_lock:
+            self._applied_image_hashes = frozenset(hashes)
+            self._applied_image_at = time.time()
+        return self._apply_received_clipboard(
+            "image", base64.b64encode(png_bytes).decode("ascii"))
 
     def _receive_offer_impl(self, offer_id) -> None:
         with self._offer_lock:
@@ -2586,10 +2652,15 @@ class InfiniteClipboard:
 
         import shutil
         dest_dir = self.config.download_path
+        is_image = getattr(fetched, "kind", None) == KIND_IMAGE
         saved = 0
         failed_overwrites: list = []
         try:
             os.makedirs(dest_dir, exist_ok=True)
+            if is_image:
+                # 이미지는 paths 없이 data(PNG 바이트)로 온다
+                self._save_received_image(dest_dir, fetched.data)
+                saved = 1
             for p in fetched.paths:
                 base = os.path.basename(p.rstrip("/\\")) or "received"
                 target = Path(dest_dir) / base
@@ -2641,18 +2712,27 @@ class InfiniteClipboard:
                 ).format(names=names),
             )
 
+        on_clipboard = is_image and self._put_received_image_on_clipboard(fetched.data)
+
         self._clear_receivable(offer_id)
         self._annotate_completed_transfer(
             offer_id, path=dest_dir, saved_dir=dest_dir, via_receive_button=True,
         )
         self._record_fetched_to_history(offer_id, fetched)
+        if on_clipboard:
+            message = t("{name} — 클립보드에 넣고 {dest_dir} 에도 저장함", self._lang)
+        elif saved:
+            message = t("{name} — {saved}개 → {dest_dir}", self._lang)
+        else:
+            message = t("{name} — 새로 저장한 파일 없음, 기존 파일 유지 ({dest_dir})", self._lang)
         self._notify(
             t("받기 완료", self._lang),
-            t("{name} — {saved}개 → {dest_dir}", self._lang).format(
-                name=name, saved=saved, dest_dir=dest_dir
-            ),
+            message.format(name=name, saved=saved, dest_dir=dest_dir),
         )
-        logger.info(f"[받기] 완료: {saved}개 → {dest_dir}")
+        logger.info(
+            f"[받기] 완료: {saved}개 → {dest_dir}"
+            + (f" (클립보드 {'반영' if on_clipboard else '바로 반영 못 함'})" if is_image else "")
+        )
 
     def _consume_ipc_request_file(self, req_file: str) -> list:
         """IPC 요청 파일을 원자적으로 선점(claim)해 목록을 읽고 임시 파일을 정리한다."""

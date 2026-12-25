@@ -204,9 +204,8 @@ class ClipboardManager:
               이미지 offer 스냅샷)가 로컬 파일 쓰기만 하므로 base64
               encode/decode 왕복이 순수 오버헤드였음), 파일 경로 리스트.
               set_clipboard_content() 는 비대칭 — 여전히 base64 str 을 받는다
-              (네트워크로 받은 base64 JSON 페이로드를 그대로 넘기는 경로용,
-              현재 v3.0 에선 이미지가 lazy-only 라 사실상 미사용이지만 대칭
-              깨졌다고 임의로 바꾸지 않음 — set 쪽은 이 최적화 범위 밖).
+              (네트워크로 받은 base64 JSON 페이로드를 그대로 넘기는 경로용.
+              v3.0.30 부터 «받기» 로 받은 이미지도 이 경로로 클립보드에 들어간다).
         """
         return self._handler.get_content()
 
